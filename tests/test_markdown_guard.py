@@ -1,10 +1,18 @@
 """`MarkdownGuard`：避开平台「形如链接、目标却不是 URL」的拒发规则，对流式的分片边界安全。"""
 
 import itertools
+import json
+import os
 import random
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import cast
 
 import pytest
 
+from qtalk_bot import markdown_guard
 from qtalk_bot.markdown_guard import (
     MarkdownGuard,
     Segment,
@@ -455,3 +463,215 @@ def test_long_line_starts_are_held_until_the_line_is_decided() -> None:
         held = guard.feed(text)
         assert text.startswith(held)
         assert held + guard.feed("\n") + guard.finish() == whole(text + "\n")
+
+
+# ---- 还没收全的一行是不是可能的围栏开头（`_MAYBE_OPEN`）：不回溯成指数级 ----
+
+_OLD_MAYBE_OPEN = re.compile(
+    r"(?: {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4})* {0,3}(?:[-+*]|[0-9]{1,9}[.)]?)? {0,4}(`*|~*)"
+)
+"""改写之前的写法（只在这里留一份，对照匹配结果）：重复项之间的空格有歧义，失败时回溯是指数级的。"""
+
+_MAYBE_OPEN = markdown_guard._MAYBE_OPEN  # pyright: ignore[reportPrivateUsage]  对照新旧写法
+
+_TOKENS = (" ", " ", "  ", "-", "*", "+", "1.", "12)", "3", "`", "``", "~", "x", "\t")
+
+_EXAMPLES = (
+    "",
+    " ",
+    "   ",
+    "    ",
+    "`",
+    "``",
+    "```",
+    "~~~",
+    "- ",
+    "-",
+    "1",
+    "1.",
+    "1)",
+    "123456789.",
+    "1234567890.",
+    "- `",
+    "-     `",
+    "-        `",
+    "- - - ```",
+    "-  -   -    ``",
+    "1.  2)   3",
+    "   - 1. * ~",
+    "    - ``",
+    "-\t`",
+    "-  x",
+    "- -  ` ",
+    "*    +       `",
+    "- " * 10 + "`",
+    "-  " * 10 + "x",
+)
+
+
+def _outcome(pattern: re.Pattern[str], text: str) -> tuple[tuple[int, int], ...] | None:
+    """整体匹配与每个捕获组的起止位置（没参与匹配的组是 `(-1, -1)`）；不匹配时是 `None`。"""
+    match = pattern.fullmatch(text)
+    return None if match is None else match.regs
+
+
+def test_outcome_compares_group_positions_not_only_text() -> None:
+    # 第 1 组是空串，位置在空格之后；只比文本的话，挪到空格之前也看不出来。
+    assert _outcome(_MAYBE_OPEN, "- ") == ((0, 2), (2, 2))
+    assert _outcome(_MAYBE_OPEN, "-  x") is None
+
+
+@pytest.mark.parametrize("text", _EXAMPLES)
+def test_maybe_open_matches_exactly_like_the_old_pattern(text: str) -> None:
+    assert _outcome(_MAYBE_OPEN, text) == _outcome(_OLD_MAYBE_OPEN, text)
+
+
+def test_maybe_open_matches_like_the_old_pattern_on_random_short_lines() -> None:
+    rng = random.Random(20261202)
+    for _ in range(20000):
+        text = "".join(rng.choice(_TOKENS) for _ in range(rng.randint(0, 10)))
+        assert _outcome(_MAYBE_OPEN, text) == _outcome(_OLD_MAYBE_OPEN, text), repr(text)
+
+
+_BOUNDARY_MARKERS = ("-", "*", "+", "1.", "10)")
+_BOUNDARY_TAILS = ("```", "``", "`", "~~~", "~", "x", "")
+
+
+@pytest.mark.parametrize(
+    ("first", "second"), list(itertools.product(("", *_BOUNDARY_MARKERS), _BOUNDARY_MARKERS))
+)
+def test_maybe_open_matches_like_the_old_pattern_at_space_count_boundaries(
+    first: str, second: str
+) -> None:
+    # 空格个数逐个取到上限之外：相邻标记之间 0–9 个，末尾的标记与围栏之间 0–13 个，行首 0–4 个。随机的短串
+    # 很少碰到这么长的空格，改动 ` {1,4}` 一类的上限时只有这里能发现。
+    for lead, between, after, tail in itertools.product(
+        range(5), range(10), range(14), _BOUNDARY_TAILS
+    ):
+        if not first and between:
+            continue
+        text = " " * lead + first + " " * between + second + " " * after + tail
+        assert _outcome(_MAYBE_OPEN, text) == _outcome(_OLD_MAYBE_OPEN, text), repr(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "possible"),
+    [
+        # 一个标记之后最多 4 + 3 + 4 = 11 个空格：项内的空格、行首的空格、围栏之前的空格。
+        ("-" + " " * 11 + "~", True),
+        ("-" + " " * 12 + "~", False),
+        ("10)" + " " * 11 + "```", True),
+        ("10)" + " " * 12 + "```", False),
+        # 相邻两个标记之间最多 4 + 3 = 7 个空格。
+        ("-" + " " * 7 + "1." + " " * 11 + "``", True),
+        ("-" + " " * 8 + "1." + " " * 11 + "``", False),
+        ("*" + " " * 7 + "+" + " " * 7 + "-", True),
+        ("*" + " " * 7 + "+" + " " * 8 + "-", False),
+        ("-" + " " * 4 + "x", False),
+        ("-" + " " * 4 + "~~~x", False),
+    ],
+)
+def test_maybe_open_space_limits(text: str, possible: bool) -> None:
+    assert (_MAYBE_OPEN.fullmatch(text) is not None) is possible
+
+
+# 在子进程里量 CPU 时间：父进程能在超时后杀掉它（退回指数级的写法时匹配根本不返回），CPU 时间也不受 CI 上
+# 别的进程拖累。argv[1] 是当前工作树的源码根（子进程要导入其中的 `qtalk_bot`）；标准输入是 JSON 的
+# 输入列表，每项 `[标记, 个数, 围栏字符, 个数, 结尾]` 拼成一行（不直接传整行：最长的有几 MB）。每行重复判断几次，
+# 输出每行最少的 CPU 秒数（JSON）。
+_TIMING_SCRIPT = """
+import json, sys, time
+from pathlib import Path
+from qtalk_bot import markdown_guard
+
+module = Path(markdown_guard.__file__).resolve()
+if not module.is_relative_to(sys.argv[1]):
+    sys.exit(f"子进程导入的是 {module}，不在当前工作树的 {sys.argv[1]} 下")
+
+seconds = []
+for unit, count, char, length, end in json.load(sys.stdin):
+    text = unit * count + char * length + end
+    best = float("inf")
+    for _ in range(5):
+        started = time.process_time()
+        matched = markdown_guard._MAYBE_OPEN.fullmatch(text)
+        markdown_guard.MarkdownGuard().feed(text)  # 还没收全的一行：delta 停在行中间时就是这样
+        best = min(best, time.process_time() - started)
+        assert matched is None, text[:40]
+    seconds.append(best)
+print(json.dumps(seconds))
+"""
+
+_TIMEOUT = 20.0
+"""子进程的硬超时（秒）。正常情况下全部输入加起来约 1 秒；旧写法下 24 个标记就要好几秒。"""
+
+_CPU_LIMIT = 1.0
+"""每行的 CPU 时间上限（秒）：最长的一行正常也只要十几毫秒，只拦得住失控的回溯。"""
+
+_GROWTH_LIMIT = 4.0
+"""规模扩大 10 倍时，每个字符的 CPU 时间最多变成几倍：线性的约 1 倍，二次的约 10 倍。"""
+
+type _Line = tuple[str, int, str, int, str]
+
+
+def _length(line: _Line) -> int:
+    unit, count, char, length, end = line
+    return len(unit) * count + len(char) * length + len(end)
+
+
+def _line_families() -> list[list[_Line]]:
+    """几族输入，每族内规模逐档扩大 10 倍；最后两档单次要几毫秒到十几毫秒，用来比较增长率。"""
+    sizes = (30, 300, 3000, 30000)
+    families: list[list[_Line]] = []
+    for unit in ("-  ", "1.  ", "*   "):  # 列表标记
+        families.append([(unit, n, "", 0, "x") for n in sizes])
+    # 制表符让正则在开头就失败，只剩逐字扫描，同样的个数快得多：放大 100 倍才到毫秒级。
+    families.append([("+ \t ", n * 100, "", 0, "x") for n in sizes])
+    for char, other in (("~", "`"), ("`", "~")):  # 一长串围栏字符之后接一个不是围栏的字符
+        for end in ("x", " ", other):
+            families.append([("", 0, char, n * 100, end) for n in sizes])
+    for unit in ("-  ", "1.  "):  # 两者组合
+        for char in "~`":
+            families.append([(unit, n, char, n * 10, "x") for n in sizes])
+    return families
+
+
+def test_maybe_open_stays_linear_on_long_unfinished_lines() -> None:
+    families = _line_families()
+    lines = [line for family in families for line in family]
+    # 测的要是当前工作树里的源码：pytest 的 pythonpath 设置、环境的 PYTHONPATH 上都可能是另一份 qtalk_bot。
+    root = Path(__file__).resolve().parents[1]
+    src = root / "src"
+    module = Path(markdown_guard.__file__).resolve()
+    if not module.is_relative_to(src):
+        pytest.fail(f"导入的是 {module}，不在当前工作树的 {src} 下")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(src), *filter(None, [os.environ.get("PYTHONPATH")])])
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _TIMING_SCRIPT, str(src)],
+            input=json.dumps(lines),
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+            check=False,
+            cwd=root,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"判断 {len(lines)} 个未收全的行超过了 {_TIMEOUT} 秒")
+    if done.returncode != 0:
+        pytest.fail(done.stderr)
+    seconds = iter(cast(list[float], json.loads(done.stdout)))
+
+    slow: list[tuple[_Line, float]] = []
+    steep: list[tuple[_Line, float]] = []
+    for family in families:
+        timed = [(line, next(seconds)) for line in family]
+        slow += [(line, t) for line, t in timed if t > _CPU_LIMIT]
+        (small, small_t), (large, large_t) = timed[-2:]
+        growth = (large_t / _length(large)) / (max(small_t, 1e-6) / _length(small))
+        if growth > _GROWTH_LIMIT:
+            steep.append((large, growth))
+    assert not slow
+    assert not steep
