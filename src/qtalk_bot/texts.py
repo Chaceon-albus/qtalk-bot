@@ -931,6 +931,12 @@ def request_failure_content(content: str) -> str:
     return f"{REQUEST_NAME}：{_one_line(content)}"
 
 
+def reminder_label(content: str, *, request: bool) -> str:
+    """列表、取消卡片、待确认的一项与流水里的方括号说明里一条提醒的写法：定时任务写成「定时任务：任务文字」，普通提醒
+    就是提醒文字。不压成一行、不转义，由用的地方处理。"""
+    return f"{REQUEST_NAME}：{content}" if request else content
+
+
 def request_message(content: str, body: str) -> str:
     """定时任务的结果（Markdown 主动消息）：第一行「**定时任务**：」加任务文字（转义、压成一行），空一行接回答。"""
     return f"**{REQUEST_NAME}**：{escape_markdown(_one_line(content))}\n\n{body}"
@@ -1026,11 +1032,18 @@ def reminder_set_prompt(
     single: bool,
     minutes: int,
     replacing: str | None = None,
+    request: bool = False,
+    replacing_request: bool = False,
 ) -> str:
     """设置提醒的确认消息（Markdown）：提醒文字是列表项，下面缩进的子条目写规则与接下来的几次（只有一次时只写时间），
     跳过的月份与闰年的说明也各写一条。`schedule` 是 `reminder_schedule()` 的结果。修改提醒时 `replacing` 是要被替换的
-    那条的文字：标题改成「要把这条提醒改成下面这样吗？」，最后一个子条目写「**替换**：原来的文字」。"""
-    lines = [f"- {escape_markdown(_one_line(content))}"]
+    那条的文字：标题改成「要把这条提醒改成下面这样吗？」，最后一个子条目写「**替换**：原来的文字」。
+
+    定时任务（`request`）：标题是「要设这个定时任务吗？」（修改时「要把这个定时任务改成下面这样吗？」），列表项写成
+    「**到点执行**：任务文字」。要被替换的那条是定时任务（`replacing_request`）时「**替换**」一行写「定时任务：原来的
+    文字」。"""
+    shown = escape_markdown(_one_line(content))
+    lines = [f"- **到点执行**：{shown}" if request else f"- {shown}"]
     if single:
         lines.append(_sub("时间", escape_markdown(schedule)))
     else:
@@ -1038,9 +1051,11 @@ def reminder_set_prompt(
         lines.append(_sub("接下来", escape_markdown(schedule)))
     lines.extend(_sub("说明", escape_markdown(note)) for note in notes)
     if replacing is not None:
-        lines.append(_sub("替换", escape_markdown(_one_line(replacing))))
+        old = reminder_label(replacing, request=replacing_request)
+        lines.append(_sub("替换", escape_markdown(_one_line(old))))
     body = "\n".join(lines)
-    title = "要设这条提醒吗？" if replacing is None else "要把这条提醒改成下面这样吗？"
+    what = "这个定时任务" if request else "这条提醒"
+    title = f"要设{what}吗？" if replacing is None else f"要把{what}改成下面这样吗？"
     return f"{title}\n\n{body}\n\n按钮 {minutes} 分钟内有效。"
 
 
@@ -1048,7 +1063,8 @@ def reminder_cancel_prompt(
     items: Sequence[tuple[str, str | None, str | None]], minutes: int
 ) -> str:
     """取消提醒的确认消息（Markdown）。`items` 是（提醒文字，规则，下次的时刻）：一次性的规则为 `None`，写「**时间**」；
-    周期性的写「**规则**」与「**下次**」，与设置卡片、列表一致。不写编号。"""
+    周期性的写「**规则**」与「**下次**」，与设置卡片、列表一致。不写编号。定时任务的文字由调用方写成「定时任务：……」
+    （`reminder_label()`）。"""
     lines: list[str] = []
     for content, rule, next_at in items:
         lines.append(f"- {escape_markdown(_one_line(content))}")
@@ -1092,18 +1108,24 @@ REMINDER_REPLACED_GONE = (
 
 
 def reminder_created(
-    *, next_at: str, remaining: int | None, once: bool = False, replaced: bool = False
+    *,
+    next_at: str,
+    remaining: int | None,
+    once: bool = False,
+    replaced: bool = False,
+    request: bool = False,
 ) -> str:
     """点了「确认」、建好之后的回复：只写下次的时刻（不重复提醒的内容，那是到点才发的话）。一次性的、或只剩一次的写
     「我会在……提醒你」；还有好几次的写还剩几次；一直重复的不写次数。修改提醒、替换了原来那条时（`replaced`）开头写
-    「改好了」。"""
+    「改好了」。定时任务（`request`）把「提醒你」换成「执行」。"""
     at = _lead(next_at)
     done = "改好了" if replaced else "设置好了"
+    verb = "执行" if request else "提醒你"
     if once or remaining == 1:
-        return f"{done}，我会在{at} 提醒你。"
+        return f"{done}，我会在{at} {verb}。"
     if remaining is None:
-        return f"{done}，下次在{at} 提醒你。"
-    return f"{done}，下次在{at} 提醒你，还剩 {remaining} 次。"
+        return f"{done}，下次在{at} {verb}。"
+    return f"{done}，下次在{at} {verb}，还剩 {remaining} 次。"
 
 
 REMINDER_ONCE_PASSED = "这个时刻已经过去了，提醒没有设。需要的话请再跟我说一次。"
@@ -1115,13 +1137,32 @@ def reminder_too_many(active: int, limit: int) -> str:
     return f"你已经有 {active} 条提醒，到了上限 {limit} 条，这条没有设。可以先取消不需要的提醒，再跟我说一次。"
 
 
-def reminder_rate_exceeded(when: str, count: int, limit: int, *, hourly: bool) -> str:
-    """`when` 是「明天 08:00 开始的这一个小时」「明天」或「11 月 26 日 星期四这一天」（`reminder_tools.period_text()`）。"""
+_RATE_HINT = "可以把间隔放宽一些，或先取消别的提醒。"
+
+
+def reminder_rate_exceeded(
+    when: str, count: int, limit: int, *, hourly: bool, request: bool = False
+) -> str:
+    """`when` 是「明天 08:00 开始的这一个小时」「明天」或「11 月 26 日 星期四这一天」（`reminder_tools.period_text()`）。
+    要设的是定时任务（`request`）时说「这个定时任务」。"""
     unit = "小时" if hourly else "天"
+    what = "这个定时任务" if request else "这条"
     return (
-        f"设了这条的话，{when}里你会收到 {count} 条提醒，超过每{unit}最多 {limit} 条的上限，所以没有设。"
-        "可以把间隔放宽一些，或先取消别的提醒。"
+        f"设了{what}的话，{when}里你会收到 {count} 条提醒，超过每{unit}最多 {limit} 条的上限，所以没有设。"
+        + _RATE_HINT
     )
+
+
+def request_rate_exceeded(when: str, count: int, limit: int) -> str:
+    """每天定时任务的次数超过上限（`[reminders].request_daily_limit`）。`when` 是「明天」或「11 月 26 日 星期四这一天」。"""
+    return (
+        f"设了这个定时任务的话，{when}你会执行 {count} 次定时任务，超过每天最多 {limit} 次的上限，所以没有设。"
+        + _RATE_HINT
+    )
+
+
+REQUEST_ADMIN_ONLY = "定时任务现在只有管理员能用，这个定时任务没有设。"
+"""点了设置定时任务的「确认」时，`[reminders].request_daily_limit` 为 0、点的人不是管理员。"""
 
 
 def reminder_cancelled(cancelled: int, gone: int) -> str:

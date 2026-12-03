@@ -17,7 +17,7 @@ from enum import Enum, StrEnum
 
 from .access import User
 from .memory_tools import FORGET_TOKEN_SECONDS
-from .reminders import Candidate, ScheduleSummary
+from .reminders import Candidate, ReminderAction, ScheduleSummary
 
 TOKEN_SECONDS = FORGET_TOKEN_SECONDS
 """确认按钮多久内有效（秒）。"""
@@ -87,10 +87,11 @@ class PendingForget:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Replaced:
-    """修改提醒时要被替换的那条：编号与内容的副本。"""
+    """修改提醒时要被替换的那条：编号、内容的副本，以及它是普通提醒还是定时任务。"""
 
     reminder_id: int
     content: str = field(repr=False)
+    action: ReminderAction = ReminderAction.MESSAGE
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -104,12 +105,14 @@ class PendingSet:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CancelItem:
-    """要取消的一条提醒：编号、内容的副本、规则（写好的；一次性的为 `None`）、下次的时刻（写好的；没有时为 `None`）。"""
+    """要取消的一条提醒：编号、内容的副本、规则（写好的；一次性的为 `None`）、下次的时刻（写好的；没有时为 `None`），
+    以及它是普通提醒还是定时任务。"""
 
     reminder_id: int
     content: str = field(repr=False)
     next: str | None
     rule: str | None = None
+    action: ReminderAction = ReminderAction.MESSAGE
 
 
 @dataclass(frozen=True, slots=True)

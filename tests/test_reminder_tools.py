@@ -149,8 +149,8 @@ EMPTY: dict[str, object] = {
 
 
 def set_call(text: str = "该吃药了", **fields: object) -> Call:
-    """不适用的字段填约定的空值。"""
-    arguments: dict[str, object] = {"text": text, **EMPTY}
+    """不适用的字段填约定的空值；`action` 默认是普通提醒（`fields` 里可以改）。"""
+    arguments: dict[str, object] = {"action": "message", "text": text, **EMPTY}
     arguments.update(fields)
     return Call(arguments, name=SET_REMINDER_NAME)
 
@@ -268,7 +268,9 @@ def test_function_shapes() -> None:
         _strict(tool.parameters)
     properties = SET_REMINDER.parameters["properties"]
     assert isinstance(properties, dict)
-    assert list(properties) == ["text", *TRIGGER_FIELDS, "replaces"]  # pyright: ignore[reportUnknownArgumentType]
+    assert list(properties) == ["action", "text", *TRIGGER_FIELDS, "replaces"]  # pyright: ignore[reportUnknownArgumentType]
+    assert SET_REMINDER.parameters["required"] == ["action", "text", *TRIGGER_FIELDS, "replaces"]
+    assert properties["action"]["enum"] == ["message", "request"]
     # 每个字段只有一种类型，不用 null 与 anyOf：不适用时填约定的空值。
     for tool in (SET_REMINDER, LIST_REMINDERS, CANCEL_REMINDER):
         assert "null" not in json.dumps(tool.parameters)
@@ -603,6 +605,7 @@ async def test_list_shows_only_the_users_own_reminders(db: Database, tmp_path: P
         "reminders": [
             {
                 "id": mine,
+                "action": "message",
                 "text": "喝水",
                 "rule": "每小时一次，从今天 17:00 起，最多 3 次",
                 "next": "今天 17:00",
@@ -760,10 +763,12 @@ async def test_users_who_cannot_chat_get_no_reminder_and_no_reply(
             await db.transaction(access.set_paused, True, START)
         case _:
             await db.execute("UPDATE users SET invite_id = NULL WHERE id = ?", (alice.id,))
+    calls = len(model.requests)
 
     for data in (*buttons(channel), "remind:没有这个令牌"):
         assert await press(chat, ALICE, data) is None
     assert await db.fetch_all("SELECT id FROM reminders") == []
+    assert len(model.requests) == calls  # 点按钮不调用模型
 
 
 async def test_once_that_passed_before_confirming(db: Database, tmp_path: Path) -> None:
@@ -973,13 +978,16 @@ async def test_prompt_lists_reminders_and_recent_sends_of_this_user(
         "reminders": [
             {
                 "id": rid,
+                "action": "message",
                 "text": "喝水",
                 "rule": "每天 08:00",
                 "next": "明天 08:00",
                 "remaining": "一直重复",
             }
         ],
-        "recently_sent": [{"text": "吃药", "scheduled": "今天 15:00", "delivery": "已发出"}],
+        "recently_sent": [
+            {"action": "message", "text": "吃药", "scheduled": "今天 15:00", "delivery": "已发出"}
+        ],
         "paused": None,
     }
     assert "鲍勃" not in system
@@ -1175,9 +1183,11 @@ async def test_removed_friend_cannot_confirm_a_new_reminder(db: Database, tmp_pa
     chat = reminder_chat(db, tmp_path, model)
     channel = await ask_set(chat, model, alice, once())
     await db.transaction(lambda conn: record_friend(conn, alice.id, present=False, at=START))
+    calls = len(model.requests)
 
     assert await press(chat, ALICE, buttons(channel)[0]) is None
     assert await db.fetch_all("SELECT id FROM reminders") == []
+    assert len(model.requests) == calls  # 点按钮不调用模型
 
 
 async def test_accepted_pending_reserves_a_reply_for_the_buttons(
@@ -1339,7 +1349,7 @@ async def test_list_shows_waiting_confirmations_of_this_user_only(
     assert listing_of(channel) == (
         "你现在没有生效的提醒。\n\n待确认，点过「确认」才会生效的：\n\n- 该吃药了"
     )
-    assert '"waiting_confirmation": ["该吃药了"]' in text
+    assert '"waiting_confirmation": [{"action": "message", "text": "该吃药了"}]' in text
     assert "鲍勃" not in text
     assert "鲍勃" not in listing_of(channel)
     # 过期的不再列出。
@@ -1352,8 +1362,8 @@ async def test_list_shows_waiting_confirmations_of_this_user_only(
 
 def test_render_list_formats() -> None:
     from qtalk_bot.reminder_state import PauseReason
-    from qtalk_bot.reminder_tools import render_list
-    from qtalk_bot.reminders import ActiveView
+    from qtalk_bot.reminder_tools import WaitingItem, render_list
+    from qtalk_bot.reminders import ActiveView, ReminderAction
 
     views = [
         ActiveView(
@@ -1394,7 +1404,11 @@ def test_render_list_formats() -> None:
         "    - **剩余**：一直重复"
     )
     assert "#" not in rendered
-    disabled = render_list(views[:1], waiting=["喝水"], paused=PauseReason.DISABLED)
+    disabled = render_list(
+        views[:1],
+        waiting=[WaitingItem(ReminderAction.MESSAGE, "喝水")],
+        paused=PauseReason.DISABLED,
+    )
     assert disabled.startswith(
         "你现在有 1 条提醒。\n你的使用权限被停用了，提醒暂停中，到点不会发。\n\n"
     )
@@ -1648,7 +1662,7 @@ async def test_replacing_a_reminder_with_one_card(db: Database, tmp_path: Path) 
     error, text = result(model)
     assert not error
     assert "还没有改好" in text
-    assert f'"replaces": {{"id": {old}, "text": "喝水"}}' in text
+    assert f'"replaces": {{"id": {old}, "action": "message", "text": "喝水"}}' in text
     assert "不用再调用 cancel_reminder" in text
     assert markdown_of(channel) == (
         "要把这条提醒改成下面这样吗？\n\n- 喝温水\n    - **规则**：每天 09:00\n"

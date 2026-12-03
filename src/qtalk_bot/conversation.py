@@ -478,6 +478,8 @@ BRIEF_REMINDERS = 20
 RECENT_SENT_SECONDS = 24 * 3600
 """系统提示词的提醒资料里列最近这么久发出过的提醒。"""
 RECENT_SENT_SHOWN = 5
+RESULT_SHOWN = 1000
+"""提醒资料里定时任务的结果（实际发给用户的回答）最多带这么多字，截断时末尾加「…」。"""
 """最多列几条最近发出过的提醒。"""
 
 
@@ -1544,6 +1546,7 @@ class Conversation:
         now = int(self._clock())
         timezone = self._timezone
         replaces = None if pending.replaces is None else pending.replaces.reminder_id
+        request = pending.candidate.action is reminders.ReminderAction.REQUEST
         result = reminders.create_reminder(
             conn,
             user.id,
@@ -1552,15 +1555,17 @@ class Conversation:
             timezone=timezone,
             now=now,
             replaces=replaces,
+            exempt=user.openid == self._admin_openid,  # 管理员的定时任务不受次数限制
         )
         match result:
             case reminders.Created(
                 reminder=reminder, first=first, remaining=remaining, replaced=replaced
             ):
                 logger.info(
-                    "用户 %s 确认%s提醒 #%d",
+                    "用户 %s 确认%s%s #%d",
                     user.label,
                     "修改" if replaces is not None else "设置",
+                    "定时任务" if request else "提醒",
                     reminder.id,
                 )
                 text = texts.reminder_created(
@@ -1568,6 +1573,7 @@ class Conversation:
                     remaining=remaining,
                     once=isinstance(reminder.trigger, Once),  # 一次性的不写「还剩 1 次」
                     replaced=replaced,
+                    request=request,
                 )
                 return text, Pressed.REPLACED if replaced else Pressed.CREATED
             case reminders.TooManyActive(active=active, limit=limit):
@@ -1579,7 +1585,17 @@ class Conversation:
                     count,
                     limit,
                     hourly=period is reminders.Period.HOUR,
+                    request=request,
                 )
+            case reminders.RequestsExceeded(start=start, count=count, limit=limit):
+                why = "超过每天定时任务的次数上限"
+                text = texts.request_rate_exceeded(
+                    reminder_tools.period_text(reminders.Period.DAY, start, timezone, now),
+                    count,
+                    limit,
+                )
+            case reminders.RequestsAdminOnly():
+                why, text = "定时任务只有管理员能用", texts.REQUEST_ADMIN_ONLY
             case reminders.NothingLeft():
                 once = isinstance(pending.candidate.trigger, Once)
                 why = "时刻已过" if once else "没有剩下的触发"
@@ -1677,7 +1693,18 @@ class Conversation:
                 failed = texts.REMINDER_SET_BUTTONS_FAILED
             case PendingCancel(items=items):
                 markdown = texts.reminder_cancel_prompt(
-                    [(item.content, item.rule, item.next) for item in items], minutes
+                    [
+                        (
+                            texts.reminder_label(
+                                item.content,
+                                request=item.action is reminders.ReminderAction.REQUEST,
+                            ),
+                            item.rule,
+                            item.next,
+                        )
+                        for item in items
+                    ],
+                    minutes,
                 )
                 labels = (
                     (texts.REMINDER_CANCEL_CONFIRM_LABEL, texts.REMINDER_CANCEL_CONFIRMED_LABEL),
@@ -1773,6 +1800,9 @@ class Conversation:
             single=isinstance(candidate.trigger, Once),
             minutes=minutes,
             replacing=None if pending.replaces is None else pending.replaces.content,
+            request=candidate.action is reminders.ReminderAction.REQUEST,
+            replacing_request=pending.replaces is not None
+            and pending.replaces.action is reminders.ReminderAction.REQUEST,
         )
 
     async def run_request(
@@ -2470,6 +2500,7 @@ class Conversation:
                 rule=view.rule,
                 next=view.next,
                 remaining=reminder_tools.remaining_value(view),
+                action=view.action.value,
             )
             for view in reminders.describe_active(
                 conn, user.id, timezone, now, BRIEF_REMINDERS, exact=False
@@ -2485,6 +2516,8 @@ class Conversation:
                     text=r.content,
                     scheduled=reminders.moment_text(r.fire_at, timezone, now),
                     delivered=r.status is reminders.SendStatus.SENT,
+                    action=r.action.value,
+                    result=None if r.result is None else _shortened(r.result, RESULT_SHOWN),
                 )
                 for r in recent
             ),
@@ -2988,10 +3021,12 @@ class Conversation:
             waiting=self._waiting_sets,
         )
 
-    def _waiting_sets(self, user_id: int) -> list[str]:
-        """这个用户还没点确认的设置提醒的内容（只在内存里的令牌：设置类、未过期、未使用、属于他的）。"""
+    def _waiting_sets(self, user_id: int) -> list[reminder_tools.WaitingItem]:
+        """这个用户还没点确认的设置提醒（只在内存里的令牌：设置类、未过期、未使用、属于他的）：种类与内容。"""
         return [
-            ticket.pending.candidate.content
+            reminder_tools.WaitingItem(
+                ticket.pending.candidate.action, ticket.pending.candidate.content
+            )
             for ticket in self._tokens.waiting(user_id, ButtonKind.SET_REMINDER)
             if isinstance(ticket.pending, PendingSet)
         ]
@@ -3802,6 +3837,11 @@ class _RequestContext:
     history: list[HistoryEntry] = field(repr=False)
     decision_history: list[HistoryEntry] = field(repr=False)  # 附件已写成简短的标记
     profile: str = field(repr=False)  # 分话题时这个用户的档案（同平时一轮对话）；没有时为空串
+
+
+def _shortened(text: str, limit: int) -> str:
+    """最多 `limit` 个字，截断时末尾加「…」（算在 `limit` 之内）。"""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _collector(run: _Run) -> Callable[[str], Awaitable[None]]:
@@ -4645,7 +4685,7 @@ class _ReminderDeps:
     settings: ReminderSettings
     admin_openid: str
     clock: Callable[[], float]
-    waiting: Callable[[int], list[str]]  # 这个用户还没点确认的设置提醒（令牌未过期、未使用）的内容
+    waiting: Callable[[int], list[reminder_tools.WaitingItem]]  # 这个用户还没点确认的设置提醒
 
 
 class _ReminderTools:
@@ -4729,7 +4769,10 @@ class _ReminderTools:
             logger.info("给用户 %s 设置提醒的参数不合法，交回说明", user.label)
             return self._failed(reminder_tools.bad_arguments(arguments), PendingSet)
         candidate = reminders.Candidate(
-            content=arguments.content, trigger=arguments.trigger, anchor=now
+            content=arguments.content,
+            trigger=arguments.trigger,
+            anchor=now,
+            action=arguments.action,
         )
         replaces = arguments.replaces
         checked = await deps.db.transaction(self._admit, candidate, now, replaces)
@@ -4762,9 +4805,10 @@ class _ReminderTools:
         replaced = isinstance(turn.pending, PendingSet)
         turn.accept(PendingSet(candidate=candidate, summary=summary, replaces=replaced_item))
         logger.info(
-            "用户 %s 要%s一条提醒%s：这一轮结束后发确认按钮",
+            "用户 %s 要%s一条%s%s：这一轮结束后发确认按钮",
             user.label,
             "修改" if replaced_item is not None else "设置",
+            "定时任务" if candidate.action is reminders.ReminderAction.REQUEST else "提醒",
             "（取代前一次）" if replaced else "",
         )
         return reminder_tools.set_pending(
@@ -4773,6 +4817,7 @@ class _ReminderTools:
             replaces=replaced_item,
             timezone=deps.timezone,
             now=now,
+            action=candidate.action,
         )
 
     def _admit(
@@ -4790,7 +4835,7 @@ class _ReminderTools:
             found = reminders.get_reminder(conn, user.id, replaces)
             if found is None or found.next is None:
                 return None
-            replaced = Replaced(reminder_id=found.id, content=found.content)
+            replaced = Replaced(reminder_id=found.id, content=found.content, action=found.action)
         admission = reminders.check_admission(
             conn,
             user.id,
@@ -4799,6 +4844,7 @@ class _ReminderTools:
             timezone=deps.timezone,
             now=now,
             replaces=replaces,
+            exempt=user.openid == deps.admin_openid,  # 管理员的定时任务不受次数限制
         )
         return admission, replaced
 
@@ -4882,6 +4928,7 @@ class _ReminderTools:
                 CancelItem(
                     reminder_id=found.id,
                     content=found.content,
+                    action=found.action,
                     next=reminders.moment_text(found.next.at, deps.timezone, now),
                     rule=None
                     if isinstance(found.trigger, Once)

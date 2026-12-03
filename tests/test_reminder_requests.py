@@ -66,6 +66,7 @@ from qtalk_bot.prompt import (
 )
 from qtalk_bot.reminder_state import PushState, get_user_state, record_friend, record_push
 from qtalk_bot.reminders import (
+    REQUEST_CONCURRENCY,
     Admitted,
     Candidate,
     Created,
@@ -130,11 +131,17 @@ async def add_request(
     when: str = "2026-11-20T16:00",
     anchor: int = T0,
     action: ReminderAction = ReminderAction.REQUEST,
+    settings: ReminderSettings | None = None,
 ) -> int:
     trigger = parse_trigger({"kind": "once", "at": when}, now=anchor, timezone=TZ)
     candidate = Candidate(content=content, trigger=trigger, anchor=anchor, action=action)
     created = await db.transaction(
-        create_reminder, user.id, candidate, settings=ReminderSettings(), timezone=TZ, now=anchor
+        create_reminder,
+        user.id,
+        candidate,
+        settings=ReminderSettings() if settings is None else settings,
+        timezone=TZ,
+        now=anchor,
     )
     assert isinstance(created, Created), created
     return created.reminder.id
@@ -223,6 +230,24 @@ async def wait_for(condition: Callable[[], bool]) -> None:
     async with asyncio.timeout(HANG_GUARD):
         while not condition():  # noqa: ASYNC110  测试里轮询替身记下的状态
             await asyncio.sleep(0)
+
+
+def lock_users(locks: UserLocks, user_id: int) -> int:
+    """持有与在等这个用户的锁的共有几个（等后台的发送走到锁前面）。"""
+    entry = locks._locks.get(user_id)  # pyright: ignore[reportPrivateUsage]  测试里看锁前排着几个
+    return 0 if entry is None else entry[1]
+
+
+def queued(scheduler: ReminderScheduler) -> int:
+    """在等执行名额的定时任务有几个（等后台派发的任务真正排上队）。"""
+    slots = scheduler._slots  # pyright: ignore[reportPrivateUsage]  测试里看排队的有几个
+    waiters = slots._waiters  # pyright: ignore[reportPrivateUsage]  asyncio.Semaphore 没有公开的等待数
+    return 0 if waiters is None else sum(not waiter.done() for waiter in waiters)
+
+
+def free_slots(scheduler: ReminderScheduler) -> int:
+    """现在空着的执行名额（都还回来时等于 `REQUEST_CONCURRENCY`）。"""
+    return scheduler._slots._value  # pyright: ignore[reportPrivateUsage]  asyncio.Semaphore 没有公开的剩余数
 
 
 def header(content: str = "查一下今天的天气") -> str:
@@ -569,9 +594,7 @@ async def finish_while_locked(
     await asyncio.wait_for(executor.started.wait(), HANG_GUARD)
     async with locks.hold(user.id):
         executor.gate.set()
-        await wait_for(lambda: executor.running == 0)
-        for _ in range(20):
-            await asyncio.sleep(0)
+        await wait_for(lambda: lock_users(locks, user.id) == 2)  # 定时任务排到了这把锁前面
         await meanwhile()
     async with asyncio.timeout(HANG_GUARD):
         await scheduler.settle()
@@ -601,10 +624,8 @@ async def test_at_most_two_tasks_run_at_once(db: Database) -> None:
 
     clock.now = DUE + 1
     assert await scheduler.tick() == 4
-    await asyncio.wait_for(executor.started.wait(), HANG_GUARD)
-    for _ in range(50):
-        await asyncio.sleep(0)
-    assert executor.running == 2
+    # 两个在执行、另外两个排上了队：并发不受限的话，排队的那两个永远不会出现，这里超时失败。
+    await wait_for(lambda: executor.running == 2 and queued(scheduler) == 2)
     gate.set()
     async with asyncio.timeout(HANG_GUARD):
         await scheduler.settle()
@@ -1770,9 +1791,7 @@ async def test_stopping_while_a_failed_task_waits_for_the_users_lock_is_request_
     async with locks.hold(alice.id):  # 用户正在进行一轮
         assert executor.gate is not None
         executor.gate.set()
-        await wait_for(lambda: executor.running == 0)
-        for _ in range(20):
-            await asyncio.sleep(0)
+        await wait_for(lambda: lock_users(locks, alice.id) == 2)  # 记下说明之后才去等锁
         row = await db.fetch_one("SELECT outcome, delivery_at FROM reminder_sends")
         assert row is not None
         assert tuple(row) == ("failed", None)  # 还没开始发，已经记下是说明
@@ -2016,3 +2035,362 @@ async def test_proof_of_the_switch_is_timed_when_the_piece_was_confirmed(db: Dat
     assert state.push_event_at == DUE + 1 - 60  # 按确认送达的时刻算水位
     # 确认送达 10 秒后用户打开开关的授权互动不会被当作过期。
     assert await db.transaction(record_push, alice.id, PushState.ON, DUE + 92, event_at=DUE + 11)
+
+
+async def test_result_is_recorded_before_the_users_lock_is_released(db: Database) -> None:
+    alice = await invited(db, ALICE, "小王")
+    await add_request(db, alice)
+    locks, clock = UserLocks(), Clock(T0)
+    seen: list[tuple[object, ...]] = []
+    waiting: list[asyncio.Task[None]] = []
+
+    async def next_turn() -> None:  # 用户在结果发出时追问：那一轮等着他的锁，开轮时读提醒资料
+        async with locks.hold(alice.id):
+            row = await db.fetch_one(
+                "SELECT s.status, i.result FROM reminder_sends AS s"
+                " JOIN reminder_send_items AS i ON i.send_id = s.id"
+            )
+            assert row is not None
+            seen.append(tuple(row))
+
+    async def asked(count: int) -> None:
+        waiting.append(asyncio.create_task(next_turn()))
+
+    scheduler, _, _ = scheduler_for(db, clock, Executor(), markdown=Hooked(asked), lock=locks.hold)
+
+    await run_at(scheduler, clock, DUE + 1)
+    async with asyncio.timeout(HANG_GUARD):
+        await asyncio.gather(*waiting)
+
+    assert seen == [("sent", MD)]
+
+
+# ---- 排队太久按迟到处理（第 2 段第 3 轮评审） ----
+
+
+async def queue_behind_two(db: Database, minutes: int) -> tuple[Executor, Sender, list[User]]:
+    """三个用户的定时任务同一分钟到期：前两个占着两个名额（等 `gate`），第三个排队；放行前把时钟往后拨 `minutes`
+    分钟。返回执行方、Markdown 发送的替身与三个用户。"""
+    users = [await invited(db, f"FAKE-OPENID-Q{n}", f"用户{n}") for n in range(3)]
+    for user in users:
+        await add_request(db, user)
+    gate = asyncio.Event()
+    clock, executor = Clock(T0), Executor(gate=gate)
+    scheduler, _, markdown = scheduler_for(db, clock, executor)
+
+    clock.now = DUE + 1
+    assert await scheduler.tick() == 3
+    await wait_for(lambda: executor.running == 2)
+    clock.now = DUE + 1 + minutes * 60
+    gate.set()
+    async with asyncio.timeout(HANG_GUARD):
+        await scheduler.settle()
+    return executor, markdown, users
+
+
+async def test_task_queued_past_the_grace_is_not_run(db: Database) -> None:
+    executor, markdown, users = await queue_behind_two(db, 31)  # 宽限默认 30 分钟
+
+    assert executor.calls == 2  # 第三个没交给模型
+    assert len(markdown.sent) == 2
+    assert summary(await failures(db, users[2])) == [(FailureReason.LATE, 1)]
+    rows = await db.fetch_all("SELECT user_id FROM reminder_sends ORDER BY id")
+    assert [row["user_id"] for row in rows] == [users[0].id, users[1].id]  # 第三个的发出记录删掉了
+
+
+async def test_task_queued_within_the_grace_still_runs(db: Database) -> None:
+    executor, markdown, users = await queue_behind_two(db, 10)
+
+    assert executor.calls == 3
+    assert len(markdown.sent) == 3
+    for user in users:
+        assert await failures(db, user) == []
+
+
+class Slow(Executor):
+    """每次执行都让替身时钟往后走 `minutes` 分钟（主、备调用合计的耗时），同时执行的几个各从自己开始的时刻算。"""
+
+    def __init__(self, clock: Clock, minutes: int) -> None:
+        super().__init__()
+        self.clock = clock
+        self.minutes = minutes
+
+    async def __call__(self, task: RequestTask, check: RequestCheck) -> RequestOutcome:
+        started = self.clock.now
+        await asyncio.sleep(0)
+        self.clock.now = max(self.clock.now, started + self.minutes * 60)
+        return await super().__call__(task, check)
+
+
+async def test_long_queues_do_not_hide_fresh_results_from_recently_sent(db: Database) -> None:
+    from qtalk_bot.reminders import recent_deliveries
+
+    alice = await invited(db, ALICE, "小王")
+    settings = ReminderSettings(
+        max_active=100, hourly_limit=60, daily_limit=1440, request_daily_limit=1000
+    )
+    for n in range(30):
+        await add_request(db, alice, content=f"任务{n}", settings=settings)
+    clock = Clock(T0)
+    scheduler, _, markdown = scheduler_for(db, clock, Slow(clock, 239), settings=settings)
+
+    await run_at(scheduler, clock, DUE + 1)
+
+    sent = await db.fetch_all(
+        "SELECT i.content, s.delivery_at FROM reminder_sends AS s"
+        " JOIN reminder_send_items AS i ON i.send_id = s.id WHERE s.status = 'sent'"
+    )
+    now = int(clock.now)
+    fresh = {row["content"] for row in sent if row["delivery_at"] >= now - 86400}
+    assert fresh
+    recent = await db.transaction(recent_deliveries, alice.id, now - 86400, 30)
+    assert fresh <= {r.content for r in recent}  # 最近 24 小时内实际发出的都在
+    assert len(markdown.sent) == len(sent)
+
+
+# ---- 排队到宽限到期就放弃、过期时复查授权（第 2 段第 4 轮评审） ----
+
+
+class Blocker(Executor):
+    """`holders` 里的用户的任务一直占着名额（等 `hold`），别的照常。"""
+
+    def __init__(self, holders: set[int], hold: asyncio.Event) -> None:
+        super().__init__()
+        self.holders = holders
+        self.hold = hold
+        self.held = 0
+
+    async def __call__(self, task: RequestTask, check: RequestCheck) -> RequestOutcome:
+        if task.user.id in self.holders:
+            self.held += 1
+            await self.hold.wait()
+        return await super().__call__(task, check)
+
+
+class Timer:
+    """替身的 sleep：记下每次要睡的秒数（`calls`），不真等，`fire()` 时叫醒正在睡的（像单调时钟上的计时器到点，
+    与墙钟 `Clock` 无关）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[float] = []
+        self._waiting: list[asyncio.Event] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.calls.append(seconds)
+        woken = asyncio.Event()
+        self._waiting.append(woken)
+        await woken.wait()
+
+    def fire(self) -> None:
+        for woken in self._waiting:
+            woken.set()
+        self._waiting.clear()
+
+
+@dataclasses.dataclass
+class Queue:
+    scheduler: ReminderScheduler
+    clock: Clock
+    executor: Blocker
+    hold: asyncio.Event  # 置位时占着名额的两个放开
+    timer: Timer  # 排队等名额的计时器
+    plain: Sender
+
+
+async def two_slots_taken(db: Database, settings: ReminderSettings) -> Queue:
+    """两个别的用户的定时任务原定 `DUE`，派发后一直占着两个名额。之后到期的定时任务都要排队；等待到期用替身的
+    sleep（`Timer`），不真等。"""
+    holders = [await invited(db, f"FAKE-OPENID-H{n}", f"占位{n}") for n in range(2)]
+    for user in holders:
+        await add_request(db, user, settings=settings)
+    hold, timer = asyncio.Event(), Timer()
+    clock, plain = Clock(T0), Sender()
+    executor = Blocker({user.id for user in holders}, hold)
+    scheduler = ReminderScheduler(
+        db,
+        send=plain,
+        send_markdown=Sender(),
+        settings=settings,
+        timezone=TZ,
+        admin_openid=ADMIN,
+        clock=clock,
+        sleep=timer,
+        execute=executor,
+    )
+    clock.now = DUE + 1
+    await scheduler.tick()
+    await wait_for(lambda: executor.held == 2)
+    return Queue(scheduler, clock, executor, hold, timer, plain)
+
+
+async def settled(queue: Queue) -> None:
+    """放开占位的两个、等都结束，再确认名额都还回来了（放弃排队的没有留下等待去拿走一个不还）。"""
+    queue.hold.set()
+    async with asyncio.timeout(HANG_GUARD):
+        await queue.scheduler.settle()
+    assert queued(queue.scheduler) == 0
+    assert free_slots(queue.scheduler) == REQUEST_CONCURRENCY
+
+
+async def test_a_task_waiting_past_the_grace_frees_its_rate_slot(db: Database) -> None:
+    alice = await invited(db, ALICE, "小王")
+    settings = ReminderSettings(hourly_limit=1, daily_limit=50, grace_minutes=2)
+    queue = await two_slots_taken(db, settings)
+    # 原定 15:59 的定时任务 16:00 补派发后排队；原定 16:02 的普通提醒要用这一小时的名额。
+    await add_request(db, alice, when="2026-11-20T15:59", settings=settings)
+    await add_request(
+        db,
+        alice,
+        when="2026-11-20T16:02",
+        action=ReminderAction.MESSAGE,
+        content="吃药",
+        settings=settings,
+    )
+    waits = len(queue.timer.calls)
+    assert await queue.scheduler.tick() == 1
+    await wait_for(lambda: len(queue.timer.calls) > waits)  # 排队的计时器登记上了
+    assert queue.timer.calls[waits:] == [
+        60
+    ]  # 16:00:01 起排队，等到 15:59 + 2 分钟的宽限过完（16:01:01）
+
+    queue.clock.now = at("2026-11-20T16:02") + 1  # 宽限到期：等名额的那一方放弃
+    queue.timer.fire()
+    await wait_for(lambda: len(queue.scheduler._jobs) == 2)  # pyright: ignore[reportPrivateUsage]  只剩占位的两个
+    assert queued(queue.scheduler) == 0  # 放弃时连名额的等待一起撤掉
+    assert await queue.scheduler.tick() == 1
+    await wait_for(lambda: bool(queue.plain.sent))
+    await settled(queue)
+
+    assert queue.plain.sent == [(ALICE, "提醒：吃药\n16:02")]  # 名额没被排队的定时任务占着
+    assert summary(await failures(db, alice)) == [(FailureReason.LATE, 1)]
+    assert alice.id not in {task.user.id for task in queue.executor.tasks}
+
+
+async def test_a_wall_clock_set_back_while_waiting_does_not_drop_the_task_early(
+    db: Database,
+) -> None:
+    alice = await invited(db, ALICE, "小王")
+    settings = ReminderSettings(grace_minutes=2)
+    queue = await two_slots_taken(db, settings)
+    await add_request(db, alice, when="2026-11-20T16:00", settings=settings)
+    waits = len(queue.timer.calls)
+    assert await queue.scheduler.tick() == 1
+    await wait_for(lambda: len(queue.timer.calls) > waits)  # 排队的计时器登记上了
+    assert queue.timer.calls[waits:] == [120]  # 16:00:01 起排队，宽限 16:02:01 过完
+    waits = len(queue.timer.calls)
+
+    # 计时器按单调时钟睡满了 120 秒，墙钟却在这期间回拨了一分钟：按墙钟还在宽限内，接着等剩下的 60 秒。
+    queue.clock.now = DUE + 61
+    queue.timer.fire()
+    await wait_for(lambda: len(queue.timer.calls) > waits)
+    assert queue.timer.calls[-1] == 60
+    assert len(queue.scheduler._jobs) == 3  # pyright: ignore[reportPrivateUsage]  还在排队
+    await settled(queue)
+
+    assert alice.id in {task.user.id for task in queue.executor.tasks}
+    assert await failures(db, alice) == []
+
+
+async def test_a_task_still_queued_after_waiting_again_gives_up_at_the_grace(
+    db: Database,
+) -> None:
+    alice = await invited(db, ALICE, "小王")
+    settings = ReminderSettings(grace_minutes=2)
+    queue = await two_slots_taken(db, settings)
+    await add_request(db, alice, when="2026-11-20T16:00", settings=settings)
+    waits = len(queue.timer.calls)
+    assert await queue.scheduler.tick() == 1
+    await wait_for(lambda: len(queue.timer.calls) > waits)
+    waits = len(queue.timer.calls)
+    queue.clock.now = DUE + 61  # 墙钟回拨过：醒来时还在宽限内，接着等
+    queue.timer.fire()
+    await wait_for(lambda: len(queue.timer.calls) > waits)
+
+    queue.clock.now = DUE + 2 * 60 + 1  # 续等到宽限截止，名额仍被占着
+    queue.timer.fire()
+    await wait_for(lambda: len(queue.scheduler._jobs) == 2)  # pyright: ignore[reportPrivateUsage]  只剩占位的两个
+    assert queued(queue.scheduler) == 0  # 放弃时连名额的等待一起撤掉
+    rows = await db.fetch_all("SELECT id FROM reminder_sends WHERE user_id = ?", (alice.id,))
+    await settled(queue)
+
+    assert rows == []  # 发出记录删掉了，不再占着额度
+    assert summary(await failures(db, alice)) == [(FailureReason.LATE, 1)]
+    assert alice.id not in {task.user.id for task in queue.executor.tasks}
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [("disable", None), ("unfriend", None), ("pause", FailureReason.PAUSED)],
+)
+async def test_expiring_rechecks_who_may_still_use_it(
+    db: Database, change: str, reason: FailureReason | None
+) -> None:
+    alice = await invited(db, ALICE, "小王")
+    settings = ReminderSettings(grace_minutes=2)
+    queue = await two_slots_taken(db, settings)
+    await add_request(db, alice, when="2026-11-20T16:00", settings=settings)
+    waits = len(queue.timer.calls)
+    assert await queue.scheduler.tick() == 1
+    await wait_for(lambda: len(queue.timer.calls) > waits)  # 排上了队
+    match change:
+        case "disable":
+            await db.transaction(access.set_user_status, alice.id, UserStatus.DISABLED)
+        case "unfriend":
+            await db.transaction(lambda conn: record_friend(conn, alice.id, present=False, at=DUE))
+        case _:
+            await db.transaction(access.set_paused, True, DUE)
+
+    queue.clock.now = DUE + 3 * 60 + 1
+    queue.timer.fire()
+    await wait_for(lambda: len(queue.scheduler._jobs) == 2)  # pyright: ignore[reportPrivateUsage]
+    assert queued(queue.scheduler) == 0  # 放弃时连名额的等待一起撤掉
+    rows = await db.fetch_all("SELECT id FROM reminder_sends WHERE user_id = ?", (alice.id,))
+    await settled(queue)
+
+    assert rows == []
+    assert [r.reason for r in await failures(db, alice)] == ([] if reason is None else [reason])
+    assert alice.id not in {task.user.id for task in queue.executor.tasks}
+
+
+async def test_results_sent_more_than_a_day_after_dispatch_stay_in_recently_sent(
+    db: Database,
+) -> None:
+    from qtalk_bot.reminders import recent_deliveries
+
+    alice = await invited(db, ALICE, "小王")
+    settings = ReminderSettings(grace_minutes=1440)  # 合法配置里最长的宽限
+    holders = [await invited(db, f"FAKE-OPENID-L{n}", f"占位{n}") for n in range(2)]
+    for user in holders:
+        await add_request(db, user, settings=settings)
+    hold = asyncio.Event()
+    clock = Clock(T0)
+
+    class Slow(Blocker):
+        async def __call__(self, task: RequestTask, check: RequestCheck) -> RequestOutcome:
+            if task.user.id == alice.id:
+                clock.now += 120 * 60  # 主、备调用合计 2 小时
+            return await super().__call__(task, check)
+
+    executor = Slow({user.id for user in holders}, hold)
+    scheduler, _, _ = scheduler_for(db, clock, executor, settings=settings)
+    clock.now = DUE + 1
+    await scheduler.tick()
+    await wait_for(lambda: executor.held == 2)
+    await add_request(db, alice, when="2026-11-20T16:01", settings=settings)
+    clock.now = DUE + 61
+    assert await scheduler.tick() == 1
+    await wait_for(lambda: queued(scheduler) == 1)  # 派发过了、排上了队，再拨时钟
+    clock.now = DUE + 60 + 1439 * 60  # 排队将近一天，还在宽限之内
+    hold.set()
+    async with asyncio.timeout(HANG_GUARD):
+        await scheduler.settle()
+
+    row = await db.fetch_one(
+        "SELECT started_at, delivery_at FROM reminder_sends WHERE user_id = ? AND status = 'sent'",
+        (alice.id,),
+    )
+    assert row is not None
+    assert row["delivery_at"] - row["started_at"] > 86400  # 派发到发送超过一天
+    now = row["delivery_at"] + 23 * 3600  # 发出之后 23 小时，仍在最近 24 小时里
+    recent = await db.transaction(recent_deliveries, alice.id, now - 86400, 5)
+    assert [r.content for r in recent] == ["查一下今天的天气"]

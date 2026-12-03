@@ -1,4 +1,5 @@
-"""提示词里的确认规则只写一处，函数说明只讲函数做什么；文字与 2026-11-22 模型实测用的一致（`measured_prompt_texts.py`）。"""
+"""提示词里的确认规则只写一处，函数说明只讲函数做什么；文字与模型实测用的一致（`measured_prompt_texts.py`：2026-11-22
+实测，定时任务改过的几处 2026-12-02 实测）。"""
 
 from datetime import datetime
 from zoneinfo import ZoneInfo

@@ -28,11 +28,14 @@ Unix 秒，由调用方传入。所有查询都带 `user_id`。
   管理员 `/pause` 期间普通提醒照发（到点不调用模型，`/pause` 针对的是对话）；到期的定时任务不执行，记失败（服务暂停中）。
 
 **定时任务**（`action = 'request'`，到点执行一个请求）：
+- 设置时（`check_admission()`、`check_rates()`）每次各算一条提醒消息（不与同一分钟的其它提醒合并），另按配置时区的
+  自然日模拟这个人每天定时任务的次数（含今天已经开始执行的），超过 `[reminders].request_daily_limit` 就拒绝
+  （`RequestsExceeded`）；上限为 0 时只有管理员能用（`RequestsAdminOnly`）。管理员（`exempt`）不受这两条限制。
 - 派发的事务里与普通提醒一起取出，但不合并：每个定时任务单独占一行发出记录（`reminder_sends.action = 'request'`）、
   单独算一条提醒消息（计入每小时、每天的上限），与推进下一次在同一个事务里（至多执行一次）。暂停、迟到与宽限的规则
   照旧；另有每人每天的次数上限 `[reminders].request_daily_limit`（管理员不受限），到了上限记「超过频率上限」。
 - 模型那一步交给执行方（`RequestExecutor`，即 `Conversation.run_request()`），在用户锁外跑，全局同时至多
-  `REQUEST_CONCURRENCY` 个，不占派发的位置（`_busy`），几分钟的模型调用挡不住同一个用户的普通提醒；拿到结果后再进
+  `REQUEST_CONCURRENCY` 个（排队等名额太久、开始执行时已晚过宽限的不执行，记迟到），不占派发的位置（`_busy`），几分钟的模型调用挡不住同一个用户的普通提醒；拿到结果后再进
   用户的锁发送。开始执行前、决策返回后、每次调用对话模型之前与发送之前都复查（`request_access()`）：停用、删了好友、
   没有授权的不调用模型、不发、不记失败；`/pause` 中的停下，记「服务暂停中」。
 - 结果作为 Markdown 主动消息发出，太长时分几片（执行方按同一套边界切好 Markdown 与纯文本两种写法），每一片发送
@@ -60,7 +63,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum, StrEnum
-from typing import Concatenate
+from typing import Concatenate, Literal
 from zoneinfo import ZoneInfo
 
 from . import access, texts
@@ -387,6 +390,21 @@ class RateExceeded:
 
 
 @dataclass(frozen=True, slots=True)
+class RequestsExceeded:
+    """新的定时任务落进的某一天（配置时区的自然日，`start` 是那天开始的时刻）里，这个人全部定时任务的次数（含今天已经
+    开始执行的）`count` 超过每天的上限 `limit`（`[reminders].request_daily_limit`）。管理员不受限。"""
+
+    start: int
+    count: int
+    limit: int
+
+
+@dataclass(frozen=True, slots=True)
+class RequestsAdminOnly:
+    """`[reminders].request_daily_limit` 为 0：定时任务只有管理员能用。"""
+
+
+@dataclass(frozen=True, slots=True)
 class NothingLeft:
     """`now` 之后一次都不剩了（一次性的时刻已过，或周期性的已全部过去）。"""
 
@@ -401,8 +419,24 @@ class TooDense:
     """模拟时要列举的触发时刻太多（超过 `MAX_ADMISSION_ITERATIONS`），按太密拒绝。"""
 
 
-type Admission = Admitted | TooManyActive | RateExceeded | NothingLeft | TooDense
-type Rejection = TooManyActive | RateExceeded | NothingLeft | TooDense | ReplacedGone
+type Admission = (
+    Admitted
+    | TooManyActive
+    | RateExceeded
+    | RequestsExceeded
+    | RequestsAdminOnly
+    | NothingLeft
+    | TooDense
+)
+type Rejection = (
+    TooManyActive
+    | RateExceeded
+    | RequestsExceeded
+    | RequestsAdminOnly
+    | NothingLeft
+    | TooDense
+    | ReplacedGone
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,11 +452,13 @@ class Created:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Schedule:
-    """准入检查里的一份日程：规则、日历式的起点，以及已知的下一次（新提醒为 `None`）。"""
+    """准入检查里的一份日程：规则、日历式的起点，已知的下一次（新提醒为 `None`），以及是不是定时任务（`request`：每次
+    各算一条消息，不与同一分钟的其它提醒合并；另计入每天定时任务的次数）。"""
 
     trigger: Trigger
     anchor: int
     resume: Occurrence | None = None
+    request: bool = False
 
 
 def check_admission(
@@ -434,34 +470,53 @@ def check_admission(
     timezone: ZoneInfo,
     now: int,
     replaces: int | None = None,
+    exempt: bool = False,
 ) -> Admission:
     """新建之前的准入检查（不看授权，由调用方另查）：有效条数、`now` 之后还有没有、频率上限的模拟
-    （`check_rates()`，计入这个人在当前小时与今天已经发出的提醒消息，以及已经到期、还在宽限内、还没发出的那一批：
-    它们马上会合成一条发出，算在当前时段里）。修改提醒时 `replaces` 是要被替换的那条的编号：条数与频率都先扣掉它
-    （不是这个人有效的提醒时没有可扣的）。"""
+    （`check_rates()`，计入这个人在当前小时与今天已经发出的提醒消息，以及已经到期、还在宽限内、还没发出的：它们马上
+    会发出，算在当前时段里；普通提醒合成一条，每个定时任务各算一条）。修改提醒时 `replaces` 是要被替换的那条的编号：
+    条数与频率都先扣掉它（不是这个人有效的提醒时没有可扣的）。
+
+    新的是定时任务时另查每天定时任务的次数（`[reminders].request_daily_limit`，计入今天已经开始执行的与已经到期还没
+    执行的）；上限为 0 时只有管理员能用（`RequestsAdminOnly`）。`exempt`（这个人是管理员）为真时都不受限。"""
+    request = candidate.action is ReminderAction.REQUEST
+    if request and not exempt and settings.request_daily_limit == 0:
+        return RequestsAdminOnly()
     reminders = [r for r in active_reminders(conn, user_id) if r.id != replaces]
     active = len(reminders)
     if active >= settings.max_active:
         return TooManyActive(active, settings.max_active)
-    existing = [Schedule(trigger=r.trigger, anchor=r.anchor_at, resume=r.next) for r in reminders]
+    existing = [
+        Schedule(
+            trigger=r.trigger,
+            anchor=r.anchor_at,
+            resume=r.next,
+            request=r.action is ReminderAction.REQUEST,
+        )
+        for r in reminders
+    ]
     hour, day = hour_start(now, timezone), day_start(now, timezone)
     # 到期的普通提醒合成一条；每个定时任务各算一条。
     dispatchable = [r for r in reminders if _dispatchable(r, settings, timezone, now)]
-    pending = int(any(r.action is ReminderAction.MESSAGE for r in dispatchable)) + sum(
-        r.action is ReminderAction.REQUEST for r in dispatchable
-    )
+    due_requests = sum(r.action is ReminderAction.REQUEST for r in dispatchable)
+    pending = int(any(r.action is ReminderAction.MESSAGE for r in dispatchable)) + due_requests
     sent = {
         (Period.HOUR, hour): count_sends_since(conn, user_id, hour) + pending,
         (Period.DAY, day): count_sends_since(conn, user_id, day) + pending,
     }
+    limited = request and not exempt
     return check_rates(
-        Schedule(trigger=candidate.trigger, anchor=candidate.anchor),
+        Schedule(trigger=candidate.trigger, anchor=candidate.anchor, request=request),
         existing,
         timezone,
         now=now,
         hourly=settings.hourly_limit,
         daily=settings.daily_limit,
         sent=sent,
+        request_limit=settings.request_daily_limit if limited else None,
+        requests_started={day: count_requests_since(conn, user_id, day) + due_requests}
+        if limited
+        else None,
     )
 
 
@@ -489,12 +544,18 @@ def check_rates(
     sent: Mapping[tuple[Period, int], int] | None = None,
     window: int = WINDOW_SECONDS,
     max_iterations: int = MAX_ADMISSION_ITERATIONS,
-) -> Admitted | RateExceeded | NothingLeft | TooDense:
+    request_limit: int | None = None,
+    requests_started: Mapping[int, int] | None = None,
+) -> Admitted | RateExceeded | RequestsExceeded | NothingLeft | TooDense:
     """频率上限的模拟（纯函数）。
 
     先从新日程在 `now` 之后的第一次起 `window` 秒内（它在这之前结束就到结束为止）选出它落进的整点小时与自然日；选中
-    的每一段时间都按整段统计这个人全部日程（含新日程在窗口之外、同一天里的次数）合并后的消息数（同一分钟的算一条，
-    加上 `sent` 里已经发出的），不超过 `hourly` 与 `daily`。只检查新日程落进的小时与日：已有的日程建立时各自验过。
+    的每一段时间都按整段统计这个人全部日程（含新日程在窗口之外、同一天里的次数）的消息数（普通提醒同一分钟的合并
+    成一条，定时任务每次各算一条；加上 `sent` 里已经发出的），不超过 `hourly` 与 `daily`。只检查新日程落进的小时与
+    日：已有的日程建立时各自验过。
+
+    新日程是定时任务、`request_limit` 不为空时，再用同样的办法查它落进的每一天里这个人全部定时任务的次数（加上
+    `requests_started` 里那一天已经开始执行的，键是那天开始的时刻），不超过 `request_limit`（`RequestsExceeded`）。
 
     任何一个小时或一天超限就停下，返回那一段时间与它的总条数。算触发时刻的每一步（含日历式从存着的下一次往后数时
     被跳过的、超限后的复算）都计入 `max_iterations`，超过就返回 `TooDense`。
@@ -502,9 +563,23 @@ def check_rates(
     sent = {} if sent is None else sent
     steps = Steps(max_iterations)
     try:
-        return _check_rates(new, existing, timezone, now, hourly, daily, sent, window, steps)
+        result = _check_rates(new, existing, timezone, now, hourly, daily, sent, window, steps)
+        if not isinstance(result, Admitted) or request_limit is None or not new.request:
+            return result
+        started: Mapping[int, int] = {} if requests_started is None else requests_started
+        return _check_requests(
+            new, existing, timezone, now, result.first, request_limit, started, window, steps
+        )
     except TooManyStepsError:
         return TooDense()
+
+
+type _Slot = int | tuple[int, int]
+"""一段时间里的一条消息：普通提醒按触发的时刻（同一分钟的合并成一条），定时任务按（第几份日程，时刻）各算一条。"""
+
+
+def _slot(index: int, schedule: Schedule, at: int) -> _Slot:
+    return (index, at) if schedule.request else at
 
 
 def _check_rates(
@@ -532,7 +607,7 @@ def _check_rates(
         )
 
     # 第一遍：新日程在窗口里落进的小时与日。光是新日程自己（加上已经发出的）就超了的，当场只复算那一段。
-    buckets: dict[tuple[Period, int], set[int]] = {}
+    buckets: dict[tuple[Period, int], set[_Slot]] = {}
     own: dict[tuple[Period, int], int] = {}
     end = first.at + window
     for occurrence in upcoming(
@@ -548,7 +623,7 @@ def _check_rates(
     # 第二遍：选中的各段时间按整段统计全部日程（含新日程在窗口之外的）。
     days = [start for period, start in buckets if period is Period.DAY]
     low, high = min(days), next_day_start(max(days), timezone)
-    for schedule in (new, *existing):
+    for index, schedule in enumerate((new, *existing)):
         for occurrence in upcoming(
             schedule.trigger,
             timezone,
@@ -563,7 +638,7 @@ def _check_rates(
                 found = buckets.get(key)
                 if found is None:
                     continue
-                found.add(occurrence.at)
+                found.add(_slot(index, schedule, occurrence.at))
                 if len(found) + sent.get(key, 0) > limits[key[0]]:
                     return _exceeded(key, new, existing, timezone, now, sent, limits[key[0]], steps)
     return Admitted(first)
@@ -586,8 +661,8 @@ def _exceeded(
         if period is Period.HOUR
         else next_day_start(start, timezone)
     )
-    minutes: set[int] = set()
-    for schedule in (new, *existing):
+    slots: set[_Slot] = set()
+    for index, schedule in enumerate((new, *existing)):
         for occurrence in upcoming(
             schedule.trigger,
             timezone,
@@ -598,8 +673,86 @@ def _exceeded(
         ):
             if occurrence.at >= stop:
                 break
-            minutes.add(occurrence.at)
-    return RateExceeded(period, start, len(minutes) + sent.get(key, 0), limit)
+            slots.add(_slot(index, schedule, occurrence.at))
+    return RateExceeded(period, start, len(slots) + sent.get(key, 0), limit)
+
+
+def _check_requests(
+    new: Schedule,
+    existing: Sequence[Schedule],
+    timezone: ZoneInfo,
+    now: int,
+    first: Occurrence,
+    limit: int,
+    started: Mapping[int, int],
+    window: int,
+    steps: Steps,
+) -> Admitted | RequestsExceeded:
+    """每天定时任务的次数（见 `check_rates()`）：先选出新的定时任务在窗口里落进的自然日（光是它自己加上已经开始执行的
+    就超了的当场复算那一天），再按整天统计这个人全部定时任务（含新的在窗口之外、同一天里的次数）。"""
+    days: dict[int, int] = {}
+    end = first.at + window
+    for occurrence in upcoming(
+        new.trigger, timezone, anchor=new.anchor, after=now, resume=new.resume, steps=steps
+    ):
+        if occurrence.at >= end:
+            break
+        day = day_start(occurrence.at, timezone)
+        days[day] = days.get(day, 0) + 1
+        if days[day] + started.get(day, 0) > limit:
+            return _requests_exceeded(day, new, existing, timezone, now, started, limit, steps)
+    counts = dict.fromkeys(days, 0)
+    low, high = min(days), next_day_start(max(days), timezone)
+    for schedule in (new, *existing):
+        if not schedule.request:
+            continue
+        for occurrence in upcoming(
+            schedule.trigger,
+            timezone,
+            anchor=schedule.anchor,
+            after=max(now, low - 1),
+            resume=schedule.resume,
+            steps=steps,
+        ):
+            if occurrence.at >= high:
+                break
+            day = day_start(occurrence.at, timezone)
+            if day not in counts:
+                continue
+            counts[day] += 1
+            if counts[day] + started.get(day, 0) > limit:
+                return _requests_exceeded(day, new, existing, timezone, now, started, limit, steps)
+    return Admitted(first)
+
+
+def _requests_exceeded(
+    day: int,
+    new: Schedule,
+    existing: Sequence[Schedule],
+    timezone: ZoneInfo,
+    now: int,
+    started: Mapping[int, int],
+    limit: int,
+    steps: Steps,
+) -> RequestsExceeded:
+    """超限的那一天里这个人全部定时任务的次数（整天复算，步数照样计入）。"""
+    stop = next_day_start(day, timezone)
+    count = 0
+    for schedule in (new, *existing):
+        if not schedule.request:
+            continue
+        for occurrence in upcoming(
+            schedule.trigger,
+            timezone,
+            anchor=schedule.anchor,
+            after=max(now, day - 1),
+            resume=schedule.resume,
+            steps=steps,
+        ):
+            if occurrence.at >= stop:
+                break
+            count += 1
+    return RequestsExceeded(day, count + started.get(day, 0), limit)
 
 
 def create_reminder(
@@ -611,13 +764,14 @@ def create_reminder(
     timezone: ZoneInfo,
     now: int,
     replaces: int | None = None,
+    exempt: bool = False,
 ) -> Created | Rejection:
     """准入检查通过就新建（同一个事务里）。不看授权：调用方（点「确认」时）在同一个事务里先用
     `access.chat_allowed()` 复查。确认之前已经过去的几次算用掉，不发、也不进失败记录。
 
     修改提醒时 `replaces` 是要被替换的那条：准入检查扣掉它，通过了才取消它、再新建，都在这个事务里；没通过时两条都
     不动。它已经不是这个人有效的提醒（被另一张修改卡片替换过、已取消或发完）时什么都不改，返回 `ReplacedGone`：
-    同一条提醒的两张修改卡片不会都生效。"""
+    同一条提醒的两张修改卡片不会都生效。`exempt` 见 `check_admission()`（管理员的定时任务不受次数限制）。"""
     if replaces is not None:
         target = get_reminder(conn, user_id, replaces)
         if target is None or target.status is not ReminderStatus.ACTIVE or target.next is None:
@@ -630,6 +784,7 @@ def create_reminder(
         timezone=timezone,
         now=now,
         replaces=replaces,
+        exempt=exempt,
     )
     if not isinstance(admission, Admitted):
         return admission
@@ -785,6 +940,7 @@ class ActiveView:
         remaining: 还剩几次（含下一次）；没有结束或数不过来时为 `None`。
         end: 结束时刻（写好的）；没有时为 `None`。
         once: 是一次性的提醒（列表里不写规则，只写下次）。
+        action: 普通提醒还是定时任务。
     """
 
     id: int
@@ -794,6 +950,7 @@ class ActiveView:
     remaining: int | None
     end: str | None
     once: bool = False
+    action: ReminderAction = ReminderAction.MESSAGE
 
 
 def describe_active(
@@ -837,6 +994,7 @@ def describe_active(
                 remaining=remaining,
                 once=isinstance(reminder.trigger, Once),
                 end=None if end is None else moment_text(resolve(end, timezone), timezone, now),
+                action=reminder.action,
             )
         )
     return views
@@ -939,33 +1097,51 @@ def local_day(moment: int, timezone: ZoneInfo) -> str:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RecentDelivery:
-    """最近发出过的一条提醒（给系统提示词）。`status` 是 `SENT` 或 `UNKNOWN`（结果不明）。"""
+    """最近发出过的一条提醒（给系统提示词）。`status` 是 `SENT` 或 `UNKNOWN`（结果不明）。`action` 是普通提醒还是定时
+    任务；`result` 是定时任务实际发出的内容（`reminder_send_items.result`），普通提醒与没有结果的为 `None`。"""
 
     reminder_id: int | None
     content: str = field(repr=False)
     fire_at: int
     sent_at: int
     status: SendStatus
+    action: ReminderAction = ReminderAction.MESSAGE
+    result: str | None = field(default=None, repr=False)
+
+
+MAX_DELIVERY_LAG_SECONDS = 2 * 86400
+"""从派发（`reminder_sends.started_at`）到实际开始发送（`delivery_at`）最多隔这么久，`recent_deliveries()` 据此给
+`started_at` 加一个下界、只扫最近的发出记录。间隔来自定时任务，推算：排队等执行名额的定时任务开始执行之前按迟到的宽限
+再判一次，超过 `[reminders].grace_minutes`（至多 1440 分钟）就不执行，所以排队至多一天；之后主、备两次模型调用各受
+`[chat].timeout_seconds`（至多 3600 秒）约束，合计至多 2 小时；再加上等用户的锁（他自己的一轮，同样受这些时限约束）。
+合计不到两天。"""
 
 
 def recent_deliveries(
     conn: sqlite3.Connection, user_id: int, since: int, limit: int = 10
 ) -> list[RecentDelivery]:
-    """这个用户在 `since` 之后发出过的提醒（含结果不明的），从新到旧，最多 `limit` 条。"""
+    """这个用户在 `since` 之后发出过的提醒（含结果不明的），从新到旧，最多 `limit` 条。按实际开始发送的时刻
+    （`delivery_at`；没有时用 `started_at`）筛选、排序：定时任务要跑一阵模型，派发得早、发得晚，按派发时刻排会被之后
+    发出的普通提醒挤掉。频率与次数的统计照旧按 `started_at`。另加 `started_at` 的下界（`since` 再往前
+    `MAX_DELIVERY_LAG_SECONDS`），查询走 `(user_id, started_at)` 的索引、只扫最近的，不扫这个用户的全部发出历史。"""
     rows = conn.execute(
-        "SELECT i.reminder_id, i.content, i.fire_at, s.started_at, s.status"
+        "SELECT i.reminder_id, i.content, i.fire_at, i.result,"
+        " coalesce(s.delivery_at, s.started_at) AS sent_at, s.status, s.action"
         " FROM reminder_sends AS s JOIN reminder_send_items AS i ON i.send_id = s.id"
-        " WHERE s.user_id = ? AND s.started_at >= ? AND s.status IN ('sent', 'unknown')"
-        " ORDER BY s.started_at DESC, s.id DESC, i.position LIMIT ?",
-        (user_id, since, limit),
+        " WHERE s.user_id = ? AND s.started_at >= ? AND coalesce(s.delivery_at, s.started_at) >= ?"
+        " AND s.status IN ('sent', 'unknown')"
+        " ORDER BY sent_at DESC, s.id DESC, i.position LIMIT ?",
+        (user_id, since - MAX_DELIVERY_LAG_SECONDS, since, limit),
     ).fetchall()
     return [
         RecentDelivery(
             reminder_id=row["reminder_id"],
             content=row["content"],
             fire_at=row["fire_at"],
-            sent_at=row["started_at"],
+            sent_at=row["sent_at"],
             status=SendStatus(row["status"]),
+            action=ReminderAction(row["action"]),
+            result=row["result"],
         )
         for row in rows
     ]
@@ -1624,8 +1800,18 @@ class ReminderScheduler:
         见 `_interrupt_job()`。"""
         progress = _Progress()
         try:
-            async with self._slots:
+            # 排队等名额太久：同迟到与补发的规则，晚过宽限的不执行（到点的内容这时多半也没用了）。等名额在宽限到期的
+            # 那一刻就放弃，发出记录随之删掉，不再占着这一小时、这一天的额度；拿到名额之后再判一次（防时钟跳变）。
+            if not await self._wait_slot(job):
+                await self._write(self._expire_job, job)
+                return
+            try:
+                if self._too_late(job):
+                    await self._write(self._expire_job, job)
+                    return
                 outcome, checked = await self._execute_job(job)
+            finally:
+                self._slots.release()
             if isinstance(outcome, RequestStopped):
                 await self._write(self._abort_job, job, checked)
                 return
@@ -1639,11 +1825,12 @@ class ReminderScheduler:
                     await self._write(self._abort_job, job, checked)
                     return
                 result = await self._deliver_job(job, outcome, progress)
-            if result.stopped is not None and not result.shown:
-                # 第一片的改发之前复查不通过：什么都没发出，同发送之前就停下。
-                await self._write(self._abort_job, job, result.stopped)
-                return
-            await self._write(self._settle_job, job, result)
+                # 在放开用户的锁之前记下结果：等着这把锁的那一轮开轮时，提醒资料里就有这次发出的结果。
+                if result.stopped is not None and not result.shown:
+                    # 第一片的改发之前复查不通过：什么都没发出，同发送之前就停下。
+                    await self._write(self._abort_job, job, result.stopped)
+                    return
+                await self._write(self._settle_job, job, result)
             self._log_job(job, result)
         except asyncio.CancelledError:
             await self._write(self._interrupt_job, job, _Snapshot.of(progress), FailureReason.LATE)
@@ -2072,6 +2259,60 @@ class ReminderScheduler:
                 (int(self._clock()), "failed" if failed else "answer", job.send_id),
             )
         return checked
+
+    async def _wait_slot(self, job: _Job) -> bool:
+        """等一个执行名额，至多等到宽限到期（`_too_late()` 开始成立的那一刻）；拿到了返回真（调用方用完要
+        `release()`），到期还没拿到返回假。等待用注入的 `sleep`，测试里可以不真等。
+
+        `sleep` 按单调时钟计时，宽限按墙钟算：计时器醒来时按墙钟复查，墙钟回拨过、还没到期的按剩下的时间接着等。"""
+        fire_at = job.item.fire_at
+        deadline = max(fire_at - fire_at % 60 + 60, fire_at + self._settings.grace_minutes * 60 + 1)
+        acquiring = asyncio.ensure_future(self._slots.acquire())
+        while True:
+            expiring = asyncio.ensure_future(self._sleep(max(0.0, deadline - self._clock())))
+            try:
+                await asyncio.wait((acquiring, expiring), return_when=asyncio.FIRST_COMPLETED)
+            except BaseException:
+                expiring.cancel()
+                await self._give_up(acquiring)
+                raise
+            expiring.cancel()
+            if acquiring.done() and not acquiring.cancelled():
+                return True
+            if self._too_late(job):
+                await self._give_up(acquiring)
+                return False
+
+    async def _give_up(self, acquiring: asyncio.Future[Literal[True]]) -> None:
+        """不再等名额：取消等待；取消与拿到名额同时发生、已经拿到了的，还回去。"""
+        if not acquiring.done():
+            acquiring.cancel()
+        await asyncio.wait((acquiring,))
+        if not acquiring.cancelled() and acquiring.exception() is None:
+            self._slots.release()
+
+    def _too_late(self, job: _Job) -> bool:
+        """拿到执行名额、真正开始执行之前按迟到的宽限再判一次（同 `_plan()`：本分钟到期的照常；更早的分钟里到期的，
+        晚过 `[reminders].grace_minutes` 就不执行，零宽限也一样）。"""
+        now = int(self._clock())
+        fire_at = job.item.fire_at
+        return fire_at < now - now % 60 and now - fire_at > self._settings.grace_minutes * 60
+
+    def _expire_job(self, conn: sqlite3.Connection, job: _Job) -> None:
+        """排队太久、不执行：什么都没发出，删掉在途的发出记录（不计入频率）。同一个事务里复查：仍然获准执行的记
+        「机器人当时没在运行或太忙」；排队期间变成不能用的按 `_abort_job()` 处理（停用、删好友、没有授权的不记失败，
+        `/pause` 中的记「服务暂停中」）。"""
+        checked = request_access(conn, job.user_id, self._admin_openid)
+        if checked is not RequestAccess.OK:
+            self._abort_job(conn, job, checked)
+            return
+        now = int(self._clock())
+        cursor = conn.execute(
+            "DELETE FROM reminder_sends WHERE id = ? AND status = 'sending'", (job.send_id,)
+        )
+        if cursor.rowcount == 1:
+            self._fail_items(conn, job.user_id, (job.item,), FailureReason.LATE, now)
+            logger.warning("用户 %s 的定时任务排队太久，晚过了宽限，不执行", job.label)
 
     def _abort_job(self, conn: sqlite3.Connection, job: _Job, checked: RequestAccess) -> None:
         """执行中途复查不通过：什么都没发，删掉在途的发出记录（不计入频率）。`/pause` 中的记「服务暂停中」；不能再用的
