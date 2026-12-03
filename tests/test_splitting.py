@@ -8,7 +8,14 @@ import random
 
 import pytest
 
-from qtalk_bot.splitting import SPLIT_HARD_BYTES, SPLIT_SOFT_BYTES, Cut, Piece, StreamSplitter
+from qtalk_bot.splitting import (
+    SPLIT_HARD_BYTES,
+    SPLIT_SOFT_BYTES,
+    Cut,
+    Piece,
+    StreamSplitter,
+    split_message,
+)
 
 
 def bubbles(pieces: list[Piece]) -> list[str]:
@@ -237,3 +244,35 @@ def test_result_does_not_depend_on_how_the_input_is_chunked(soft: int, hard: int
     assert all(result == results[0] for result in results)
     for chunks in chunkings(MIXED):
         assert original(run(MIXED, chunks, soft=soft, hard=hard)) == MIXED
+
+
+# ---- 写好的整条消息（定时任务的结果） ----
+
+
+def test_short_message_is_one_part_and_empty_is_none() -> None:
+    assert split_message("**定时任务**：查天气\n\n晴") == ["**定时任务**：查天气\n\n晴"]
+    assert split_message("") == []
+
+
+def test_long_message_is_cut_between_paragraphs_like_a_stream() -> None:
+    paragraph = "一段话。" * 125 + "\n\n"  # 约 1500 字节
+    text = paragraph * 20
+
+    parts = split_message(text)
+
+    assert len(parts) >= 2
+    assert "".join(parts) == text
+    assert all(len(part.encode()) <= SPLIT_HARD_BYTES for part in parts)
+    assert all(part.endswith("\n\n") for part in parts[:-1])  # 切在段落之间
+
+
+def test_cut_inside_a_code_block_closes_and_reopens_the_fence() -> None:
+    code = "".join(f"line = {n:04d}  # " + "x" * 60 + "\n" for n in range(400))
+    text = "看代码：\n\n```python\n" + code + "```\n"
+
+    parts = split_message(text)
+
+    assert len(parts) >= 2
+    assert parts[0].endswith("\n```")
+    assert all(part.startswith("```python\n") for part in parts[1:])
+    assert all(len(part.encode()) <= SPLIT_HARD_BYTES for part in parts)

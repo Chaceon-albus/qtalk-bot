@@ -4447,6 +4447,19 @@ async def test_proactive_sender_sends_plain_text_without_reply_to(db: Database) 
     assert sent["path"] == f"/v2/users/{ALICE}/messages"
 
 
+async def test_proactive_sender_sends_markdown_without_reply_to(db: Database) -> None:
+    platform = Platform([])
+    async with bot_on(platform) as bot:
+        send = bot_module.ProactiveSender(bot)
+        assert await send.markdown(ALICE, "**定时任务**：查天气\n\n晴") is Delivery.SENT
+
+    (sent,) = platform.sent
+    assert sent["markdown"] == {"content": "**定时任务**：查天气\n\n晴"}
+    assert "content" not in sent
+    assert "msg_id" not in sent
+    assert sent["path"] == f"/v2/users/{ALICE}/messages"
+
+
 @pytest.mark.parametrize(
     ("respond", "delivery"),
     [
@@ -4461,3 +4474,4 @@ async def test_proactive_sender_classifies_failures(
     async with bot_on(platform) as bot:
         send = bot_module.ProactiveSender(bot)
         assert await send(ALICE, "提醒：吃药") is delivery
+        assert await send.markdown(ALICE, "**定时任务**：查天气") is delivery

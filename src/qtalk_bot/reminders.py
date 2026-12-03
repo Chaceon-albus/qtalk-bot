@@ -25,7 +25,23 @@ Unix 秒，由调用方传入。所有查询都带 `user_id`。
 - 有限次数（count 或 end）的提醒发最后一次时，那一条末尾注明「最后一次」。
 - 停用、删了好友、没有授权的用户（`pause_reason()`）：不发，跳过的不补，也不进失败记录；期间已过时刻的一次性提醒
   作废。从暂停变回可发时，在记下恢复的同一个事务里把已经过去、还没处理的次数静默推进（恢复时推进，`reminder_state.py`）。
-  管理员 `/pause` 期间照发（第一版到点不调用模型）。
+  管理员 `/pause` 期间普通提醒照发（到点不调用模型，`/pause` 针对的是对话）；到期的定时任务不执行，记失败（服务暂停中）。
+
+**定时任务**（`action = 'request'`，到点执行一个请求）：
+- 派发的事务里与普通提醒一起取出，但不合并：每个定时任务单独占一行发出记录（`reminder_sends.action = 'request'`）、
+  单独算一条提醒消息（计入每小时、每天的上限），与推进下一次在同一个事务里（至多执行一次）。暂停、迟到与宽限的规则
+  照旧；另有每人每天的次数上限 `[reminders].request_daily_limit`（管理员不受限），到了上限记「超过频率上限」。
+- 模型那一步交给执行方（`RequestExecutor`，即 `Conversation.run_request()`），在用户锁外跑，全局同时至多
+  `REQUEST_CONCURRENCY` 个，不占派发的位置（`_busy`），几分钟的模型调用挡不住同一个用户的普通提醒；拿到结果后再进
+  用户的锁发送。开始执行前、决策返回后、每次调用对话模型之前与发送之前都复查（`request_access()`）：停用、删了好友、
+  没有授权的不调用模型、不发、不记失败；`/pause` 中的停下，记「服务暂停中」。
+- 结果作为 Markdown 主动消息发出，太长时分几片（执行方按同一套边界切好 Markdown 与纯文本两种写法），每一片发送
+  之前都复查；某一片被平台明确拒绝 Markdown 时从这一片起改发纯文本版，已经送达的不重发。模型那边没做成时当场发一条
+  说明，说明没确认送达的记「没能完成」。确认送达与结果不明的各片存进 `reminder_send_items.result`。
+- 关停时被取消的：还没开始发送的删掉发出记录、记「机器人当时没在运行或太忙」，已经开始发送的记「可能没送到」（发的
+  是说明的记「没能完成」）；重启时按 `reminder_sends.delivery_at`（开始发送的时刻）与 `outcome`（发的是回答还是说明）
+  同样区分。
+- 清理时，还在途的发送引用的提醒行留着（一次性的定时任务派发时就已发完，排队久了也不能被删）。
 
 **失败通知**：失败表按「提醒 × 原因 × 未告知」合并成一行。用户真正开始一轮对话时（`Conversation` 在他的锁里、发
 「正在输入」之前调用 `ReminderService.notify_in_turn()`），或打开主动消息开关时（`ReminderService.push_switched()`，
@@ -43,7 +59,8 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mappi
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from enum import StrEnum
+from enum import Enum, StrEnum
+from typing import Concatenate
 from zoneinfo import ZoneInfo
 
 from . import access, texts
@@ -102,7 +119,7 @@ UPCOMING_SHOWN = 3
 
 
 class ReminderAction(StrEnum):
-    """到点做什么：发一句话（第一版），或执行一个请求（以后）。"""
+    """到点做什么：发一句话（`message`），或执行一个请求（`request`，对用户叫「定时任务」）。"""
 
     MESSAGE = "message"
     REQUEST = "request"
@@ -115,12 +132,15 @@ class ReminderStatus(StrEnum):
 
 
 class FailureReason(StrEnum):
-    """提醒没能按时发出的粗分原因；值存进失败表。被平台拒发一律记 `SEND_ERROR`。"""
+    """提醒没能按时发出的粗分原因；值存进失败表。被平台拒发一律记 `SEND_ERROR`。`PAUSED`（管理员 `/pause` 期间到期
+    的定时任务不执行）与 `REQUEST_FAILED`（定时任务的模型那边没做成、当场的说明也没确认送达）只用于定时任务。"""
 
     LATE = "late"
     SEND_ERROR = "send_error"
     RATE_LIMITED = "rate_limited"
     MAYBE_LOST = "maybe_lost"
+    PAUSED = "paused"
+    REQUEST_FAILED = "request_failed"
 
     @property
     def label(self) -> str:
@@ -132,6 +152,8 @@ _REASON_LABELS = {
     FailureReason.SEND_ERROR: texts.REMINDER_REASON_SEND_ERROR,
     FailureReason.RATE_LIMITED: texts.REMINDER_REASON_RATE_LIMITED,
     FailureReason.MAYBE_LOST: texts.REMINDER_REASON_MAYBE_LOST,
+    FailureReason.PAUSED: texts.REMINDER_REASON_PAUSED,
+    FailureReason.REQUEST_FAILED: texts.REMINDER_REASON_REQUEST_FAILED,
 }
 _REASON_ORDER = {reason: number for number, reason in enumerate(FailureReason)}
 
@@ -156,6 +178,79 @@ type ProactiveSend = Callable[[str, str], Awaitable[Delivery]]
 """给 openid 发一条纯文本的主动消息（接线层实现，不抛异常，结果按 `Delivery` 分三种）。"""
 type NoticeSend = Callable[[str], Awaitable[Delivery]]
 """被动回复一条纯文本（这一轮的用户消息，或一条授权互动），不抛异常。"""
+
+REQUEST_CONCURRENCY = 2
+"""全局同时最多执行几个定时任务的模型调用；其余的排队等。"""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RequestTask:
+    """交给对话模型执行的一个定时任务（`RequestExecutor`）。
+
+    Attributes:
+        user: 这个提醒的用户；历史与档案只取他的。
+        content: 用户设好的请求（任务文字）。
+        set_at: 设好的时刻（`reminders.anchor_at`，UTC 的 Unix 秒）。
+    """
+
+    user: User
+    content: str = field(repr=False)
+    set_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class RequestPart:
+    """要发的一片（一条主动消息）：Markdown 与纯文本两种写法，按同一段原文写成，平台拒绝 Markdown 时这一片改发
+    纯文本版。"""
+
+    markdown: str = field(repr=False)
+    plain: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class RequestAnswer:
+    """模型做成了：要发的各片，已经含第一行的「定时任务：」、末尾的「来源」与没写完的说明，每片都不超过平台的长度
+    上限（见 `Conversation.run_request()`）。"""
+
+    parts: tuple[RequestPart, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RequestFailed:
+    """模型那边没做成：主、备都失败、超时、只有空白或被拦截。"""
+
+
+@dataclass(frozen=True, slots=True)
+class RequestStopped:
+    """执行中途复查（`RequestCheck`）不通过：停下，没有再调用模型。"""
+
+
+type RequestOutcome = RequestAnswer | RequestFailed | RequestStopped
+type RequestCheck = Callable[[], Awaitable[bool]]
+"""执行方在开始执行前、决策返回后、每次调用对话模型（含换备用模型）之前调用：复查这个用户此刻还能不能执行定时任务，
+返回假就停下（`RequestStopped`）。"""
+type RequestExecutor = Callable[[RequestTask, RequestCheck], Awaitable[RequestOutcome]]
+"""执行一个定时任务：选模型、调用对话模型，交回结果（`Conversation.run_request()`）。被取消时取消照常传播，已经
+发生的决策与用量由执行方自己记下。"""
+
+
+class RequestAccess(Enum):
+    """此刻能不能执行这个用户的定时任务（`request_access()`）。"""
+
+    OK = "ok"
+    GONE = "gone"  # 停用、删了好友、没有授权：不调用模型、不发、不记失败（同提醒的暂停）
+    PAUSED = "paused"  # 管理员 `/pause` 中：不执行，记失败（服务暂停中）
+
+
+def request_access(conn: sqlite3.Connection, user_id: int, admin_openid: str) -> RequestAccess:
+    """复查这个用户此刻能不能执行定时任务：提醒暂停（`pause_reason()`）的、不能使用对话的是 `GONE`；只因为管理员
+    `/pause` 而不能使用对话的是 `PAUSED`（管理员自己不受 `/pause` 影响，同对话）。"""
+    user = access.get_user(conn, user_id)
+    if user is None or pause_reason(conn, user, admin_openid) is not None:
+        return RequestAccess.GONE
+    if access.chat_allowed(conn, user_id, admin_openid):
+        return RequestAccess.OK
+    return RequestAccess.PAUSED if access.is_paused(conn) else RequestAccess.GONE
 
 
 class ReminderTextError(ValueError):
@@ -350,7 +445,11 @@ def check_admission(
         return TooManyActive(active, settings.max_active)
     existing = [Schedule(trigger=r.trigger, anchor=r.anchor_at, resume=r.next) for r in reminders]
     hour, day = hour_start(now, timezone), day_start(now, timezone)
-    pending = 1 if any(_dispatchable(r, settings, timezone, now) for r in reminders) else 0
+    # 到期的普通提醒合成一条；每个定时任务各算一条。
+    dispatchable = [r for r in reminders if _dispatchable(r, settings, timezone, now)]
+    pending = int(any(r.action is ReminderAction.MESSAGE for r in dispatchable)) + sum(
+        r.action is ReminderAction.REQUEST for r in dispatchable
+    )
     sent = {
         (Period.HOUR, hour): count_sends_since(conn, user_id, hour) + pending,
         (Period.DAY, day): count_sends_since(conn, user_id, day) + pending,
@@ -873,10 +972,22 @@ def recent_deliveries(
 
 
 def count_sends_since(conn: sqlite3.Connection, user_id: int, since: int) -> int:
-    """这个用户在 `since` 之后开始发送的提醒消息数（在途的、发出的、结果不明的；被拒的不算）。"""
+    """这个用户在 `since` 之后开始发送的提醒消息数（在途的、发出的、结果不明的；被拒的不算）。合并的普通提醒算一条，
+    每个定时任务各算一条。"""
     row = conn.execute(
         "SELECT count(*) FROM reminder_sends"
         " WHERE user_id = ? AND started_at >= ? AND status != 'rejected'",
+        (user_id, since),
+    ).fetchone()
+    return int(row[0])
+
+
+def count_requests_since(conn: sqlite3.Connection, user_id: int, since: int) -> int:
+    """这个用户在 `since` 之后开始执行的定时任务数（口径同 `count_sends_since()`：在途的、发出的、结果不明的算，被拒的
+    不算）。"""
+    row = conn.execute(
+        "SELECT count(*) FROM reminder_sends WHERE user_id = ? AND action = 'request'"
+        " AND started_at >= ? AND status != 'rejected'",
         (user_id, since),
     ).fetchone()
     return int(row[0])
@@ -1036,14 +1147,17 @@ def take_notice(
 
 
 def purge_reminders(conn: sqlite3.Connection, now: int, retention_days: int) -> int:
-    """删掉 `retention_days` 天前发完或取消的提醒（还有没告知的失败引用它的留着）、已告知的失败记录，以及过期的发出
-    记录（至少留 `SEND_KEEP_DAYS` 天）。返回删掉的行数。"""
+    """删掉 `retention_days` 天前发完或取消的提醒（还有没告知的失败引用它的、还在途的发送引用它的留着）、已告知的失败
+    记录，以及过期的发出记录（至少留 `SEND_KEEP_DAYS` 天）。返回删掉的行数。"""
     cutoff = now - retention_days * 86400
-    # 还有没告知的失败行引用它的不删：失败通知按提醒编号把同一条提醒的几种失败合成一行。
+    # 还有没告知的失败行引用它的不删：失败通知按提醒编号把同一条提醒的几种失败合成一行。还在途的发送（如排队很久的
+    # 定时任务，一次性的派发时就已发完）引用它的也不删：收尾时要按这个编号记失败，删掉了外键就对不上。
     removed = conn.execute(
         "DELETE FROM reminders WHERE status != 'active' AND ended_at < ? AND NOT EXISTS"
         " (SELECT 1 FROM reminder_failures AS f"
-        " WHERE f.reminder_id = reminders.id AND f.notified_at IS NULL)",
+        " WHERE f.reminder_id = reminders.id AND f.notified_at IS NULL) AND NOT EXISTS"
+        " (SELECT 1 FROM reminder_send_items AS i JOIN reminder_sends AS s ON s.id = i.send_id"
+        " WHERE i.reminder_id = reminders.id AND s.status = 'sending')",
         (cutoff,),
     ).rowcount
     removed += conn.execute(
@@ -1241,6 +1355,12 @@ class _Item:
     fire_at: int
     late: int
     last: bool = False  # 有限次数（count 或 end）的提醒的最后一次
+    request: bool = False  # 定时任务（失败记录里的内容前面写明是定时任务）
+
+    @property
+    def failure_content(self) -> str:
+        """记进失败表的内容副本：定时任务前面写明「定时任务：」，失败通知里分得出来。"""
+        return texts.request_failure_content(self.content) if self.request else self.content
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1252,11 +1372,107 @@ class _Plan:
     items: tuple[_Item, ...]
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Job:
+    """一个到期的定时任务：在途的发出记录（`reminder_sends` 里单独一行）与要交给模型的东西。"""
+
+    send_id: int
+    user_id: int
+    openid: str = field(repr=False)
+    label: str
+    item: _Item
+    set_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Dispatch:
+    """一次派发要做的：合并成一条的普通提醒（没有时为 `None`），与各自单独执行的定时任务。"""
+
+    message: _Plan | None
+    jobs: tuple[_Job, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _JobResult:
+    """一个定时任务发送的结果：`delivery` 是整体的送达情况；`shown` 是确认送达与结果不明的各片（从没发过、被拒的
+    不在里面）；`failed` 是模型那边没做成、发的是当场的说明；`stopped` 是发到中途复查不通过的原因（这时已发出的各片
+    都确认送达了）。"""
+
+    delivery: Delivery
+    shown: tuple[str, ...] = field(default=(), repr=False)
+    failed: bool = False
+    stopped: RequestAccess | None = None
+
+    @property
+    def text(self) -> str | None:
+        """记进 `reminder_send_items.result` 的内容：各片连起来；一片都没有时为 `None`。"""
+        return "".join(self.shown) if self.shown else None
+
+
+def _interrupted(
+    failed: bool, in_flight: bool, otherwise: FailureReason = FailureReason.LATE
+) -> FailureReason:
+    """定时任务被打断（关停、意外的异常、重启时还在途）时记的原因：模型那边没做成的（要发的是说明）一律记「没能
+    完成」；要发的是回答、有一次发送结果不明的记「可能没送到」；其余（还没开始发、或发了几片后停下）记 `otherwise`。
+    是否已经开始发送只决定发出记录怎么收尾（`_interrupt_job()`），不决定原因。"""
+    if failed:
+        return FailureReason.REQUEST_FAILED
+    return FailureReason.MAYBE_LOST if in_flight else otherwise
+
+
+@dataclass(frozen=True, slots=True)
+class _Snapshot:
+    """`_Progress` 在某一刻的样子（交给数据库线程）。"""
+
+    failed: bool
+    shown: tuple[str, ...] = field(repr=False)
+    pending: str | None = field(repr=False)
+    done: bool = False
+
+    @property
+    def attempted(self) -> tuple[str, ...]:
+        return (*self.shown, *(() if self.pending is None else (self.pending,)))
+
+    @staticmethod
+    def of(progress: _Progress) -> _Snapshot:
+        return _Snapshot(progress.failed, tuple(progress.shown), progress.pending, progress.done)
+
+
+class _Progress:
+    """一个定时任务发到哪儿了，放在执行它的任务上（不在 `_deliver_job()` 的局部变量里），被取消时据此收尾：
+    `failed` 是模型那边没做成（要发的是说明）；`shown` 是确认送达的各片；`pending` 是正在等平台响应的那一次发送的
+    内容（没有在途的发送时为 `None`）；`done` 是最后一片（或说明）已经确认送达。"""
+
+    def __init__(self) -> None:
+        self.failed = False
+        self.done = False
+        self.shown: list[str] = []
+        self.pending: str | None = None
+
+    async def send(self, send: Callable[[str], Awaitable[Delivery]], text: str) -> Delivery:
+        """发一片并记下进度：发出之前记为在途，确认送达后记进 `shown`；被拒的不记，结果不明的留在 `pending`。"""
+        self.pending = text
+        delivery = await send(text)
+        if delivery is not Delivery.UNKNOWN:
+            self.pending = None
+        if delivery is Delivery.SENT:
+            self.shown.append(text)
+        return delivery
+
+    @property
+    def attempted(self) -> tuple[str, ...]:
+        """确认送达与结果不明的各片（记进 `reminder_send_items.result`）。"""
+        return (*self.shown, *(() if self.pending is None else (self.pending,)))
+
+
 class ReminderScheduler:
-    """到点发送提醒，规则见模块 docstring。`run()` 一直运行到被取消；关停时先 `stop()` 再取消任务。
+    """到点发送提醒、执行定时任务，规则见模块 docstring。`run()` 一直运行到被取消；关停时先 `stop()` 再取消任务。
 
     `lock` 是每用户的锁（`Conversation.user_lock()`）；不给时用自己的。时钟、等待与发送的时限都可以注入，测试里不真等：
-    `recover()`、`tick()` 与 `settle()`（等这一轮派出的发送都结束）可以直接调用。
+    `recover()`、`tick()` 与 `settle()`（等这一轮派出的发送与定时任务都结束）可以直接调用。
+
+    `execute` 执行定时任务（`Conversation.run_request()`），不给时到期的定时任务按「没能完成」处理；`send_markdown`
+    发 Markdown 的主动消息（定时任务的结果），不给时直接发纯文本版。
     """
 
     def __init__(
@@ -1271,9 +1487,13 @@ class ReminderScheduler:
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         send_timeout: float = SEND_TIMEOUT_SECONDS,
+        execute: RequestExecutor | None = None,
+        send_markdown: ProactiveSend | None = None,
     ) -> None:
         self._db = db
         self._send = send
+        self._send_markdown = send_markdown
+        self._execute = execute
         self._settings = settings
         self._timezone = timezone
         self._admin_openid = admin_openid
@@ -1282,6 +1502,9 @@ class ReminderScheduler:
         self._sleep = sleep
         self._send_timeout = send_timeout
         self._busy: dict[int, asyncio.Task[None]] = {}
+        # 执行中的定时任务：不占 `_busy`（模型可能要几分钟，不能挡住同一个用户的普通提醒），关停时一起取消。
+        self._jobs: set[asyncio.Task[None]] = set()
+        self._slots = asyncio.Semaphore(REQUEST_CONCURRENCY)
         self._stopped = False
 
     async def run(self) -> None:
@@ -1298,23 +1521,27 @@ class ReminderScheduler:
                     logger.warning("检查到期的提醒出错：%s", type(exc).__name__)
                 await self._sleep(60 - self._clock() % 60 + TICK_SLACK_SECONDS)
         finally:
-            tasks = list(self._busy.values())
-            for task in tasks:
-                task.cancel()
-            if tasks:
+            while tasks := [t for t in (*self._busy.values(), *self._jobs) if not t.done()]:
+                for task in tasks:
+                    task.cancel()
                 await asyncio.wait(tasks)
 
     def stop(self) -> None:
-        """同步的停止请求（关停的第 0 步）：不再派出新的发送，取消在途的。"""
+        """同步的停止请求（关停的第 0 步）：不再派出新的发送，取消在途的发送与执行中的定时任务。"""
         self._stopped = True
-        for task in self._busy.values():
+        for task in (*self._busy.values(), *self._jobs):
             task.cancel()
 
     async def recover(self) -> None:
-        """启动时：上次还在途的发送按结果不明记失败（可能没送到）；配置的时区变了的提醒按新时区重算下一次。"""
-        lost, moved = await self._db.transaction(self._recover, int(self._clock()))
+        """启动时：上次还在途的发送按结果不明记失败（可能没送到），还没开始发的定时任务按迟到记失败；配置的时区变了的
+        提醒按新时区重算下一次。"""
+        lost, late, moved = await self._db.transaction(self._recover, int(self._clock()))
         if lost:
             logger.warning("上次停机时有 %d 条提醒消息还在发送中，按「可能没送到」记下", lost)
+        if late:
+            logger.warning(
+                "上次停机时有 %d 个定时任务还没开始发送，按「机器人当时没在运行或太忙」记下", late
+            )
         if moved:
             logger.info("配置的时区变了，按新时区重算了 %d 条提醒的下一次", moved)
 
@@ -1339,9 +1566,9 @@ class ReminderScheduler:
         return started
 
     async def settle(self) -> None:
-        """等已经派出的发送都结束。"""
-        while self._busy:
-            await asyncio.wait(list(self._busy.values()))
+        """等已经派出的发送与定时任务都结束。"""
+        while self._busy or self._jobs:
+            await asyncio.wait([*self._busy.values(), *self._jobs])
 
     def _finished(self, user_id: int, task: asyncio.Task[None]) -> None:
         if self._busy.get(user_id) is task:
@@ -1349,33 +1576,224 @@ class ReminderScheduler:
         if not task.cancelled() and (exc := task.exception()) is not None:
             logger.warning("发送用户 #%d 的提醒时出错：%s", user_id, type(exc).__name__)
 
+    def _job_finished(self, task: asyncio.Task[None]) -> None:
+        self._jobs.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logger.warning("执行定时任务时出错：%s", type(exc).__name__)
+
     async def _dispatch(self, user_id: int) -> None:
         async with self._lock(user_id):
-            plan = await self._db.transaction(self._plan, user_id)
-            if plan is None:
+            dispatch = await self._db.transaction(self._plan, user_id)
+            if dispatch is None:
                 return
-            try:
-                async with asyncio.timeout(self._send_timeout):
-                    delivery = await self._send(plan.openid, plan.text)
-            except TimeoutError:
-                delivery = Delivery.UNKNOWN
-            except asyncio.CancelledError:
-                await self._settle_shielded(plan, Delivery.UNKNOWN)
-                raise
-            await self._settle_shielded(plan, delivery)
-            match delivery:
-                case Delivery.SENT:
-                    logger.info(
-                        "给用户 %s 发了 %d 条提醒（合成一条消息）", plan.label, len(plan.items)
-                    )
-                case Delivery.NOT_SENT:
-                    logger.warning("给用户 %s 的提醒被平台拒发，记为失败", plan.label)
-                case Delivery.UNKNOWN:
-                    logger.warning("给用户 %s 的提醒不确定是否送达，不重试，记为失败", plan.label)
+            # 定时任务先派出去（模型那一步在用户锁外跑），再在锁里发合并的普通提醒。
+            for job in dispatch.jobs:
+                task = asyncio.create_task(self._run_job(job))
+                self._jobs.add(task)
+                task.add_done_callback(self._job_finished)
+            if dispatch.message is not None:
+                await self._send_plan(dispatch.message)
+
+    async def _send_plan(self, plan: _Plan) -> None:
+        try:
+            async with asyncio.timeout(self._send_timeout):
+                delivery = await self._send(plan.openid, plan.text)
+        except TimeoutError:
+            delivery = Delivery.UNKNOWN
+        except asyncio.CancelledError:
+            await self._settle_shielded(plan, Delivery.UNKNOWN)
+            raise
+        await self._settle_shielded(plan, delivery)
+        match delivery:
+            case Delivery.SENT:
+                logger.info("给用户 %s 发了 %d 条提醒（合成一条消息）", plan.label, len(plan.items))
+            case Delivery.NOT_SENT:
+                logger.warning("给用户 %s 的提醒被平台拒发，记为失败", plan.label)
+            case Delivery.UNKNOWN:
+                logger.warning("给用户 %s 的提醒不确定是否送达，不重试，记为失败", plan.label)
 
     async def _settle_shielded(self, plan: _Plan, delivery: Delivery) -> None:
         writing = asyncio.ensure_future(self._db.transaction(self._settle, plan, delivery))
         await asyncio.shield(writing)
+
+    # ---- 定时任务 ----
+
+    async def _run_job(self, job: _Job) -> None:
+        """执行一个定时任务：模型那一步在用户锁外（全局同时至多 `REQUEST_CONCURRENCY` 个），拿到结果后再进用户的锁
+        发送（与他的轮次串行，免得截断正在写的流式回答）。被取消（关停）或出了意外时按发送的进度（`_Progress`）收尾，
+        见 `_interrupt_job()`。"""
+        progress = _Progress()
+        try:
+            async with self._slots:
+                outcome, checked = await self._execute_job(job)
+            if isinstance(outcome, RequestStopped):
+                await self._write(self._abort_job, job, checked)
+                return
+            if isinstance(outcome, RequestFailed):
+                # 从这时起就按「没能完成」分类（之后可能还要长时间等用户的锁）；记进库里，重启时同样分类。
+                progress.failed = True
+                await self._write(self._note_failed, job)
+            async with self._lock(job.user_id):
+                checked = await self._db.transaction(self._begin_delivery, job, progress.failed)
+                if checked is not RequestAccess.OK:
+                    await self._write(self._abort_job, job, checked)
+                    return
+                result = await self._deliver_job(job, outcome, progress)
+            if result.stopped is not None and not result.shown:
+                # 第一片的改发之前复查不通过：什么都没发出，同发送之前就停下。
+                await self._write(self._abort_job, job, result.stopped)
+                return
+            await self._write(self._settle_job, job, result)
+            self._log_job(job, result)
+        except asyncio.CancelledError:
+            await self._write(self._interrupt_job, job, _Snapshot.of(progress), FailureReason.LATE)
+            raise
+        except Exception:
+            # 意外的异常：同上收尾，还没发出的按「没能完成」记，再原样抛出（`_job_finished()` 记日志）。
+            await self._write(
+                self._interrupt_job, job, _Snapshot.of(progress), FailureReason.REQUEST_FAILED
+            )
+            raise
+
+    async def _execute_job(self, job: _Job) -> tuple[RequestOutcome, RequestAccess]:
+        """交给执行方；返回结果与最近一次复查的结论（停下时据此区分 `/pause` 与不能再用）。"""
+        checked = RequestAccess.OK
+
+        async def check() -> bool:
+            nonlocal checked
+            checked = await self._db.transaction(request_access, job.user_id, self._admin_openid)
+            return checked is RequestAccess.OK
+
+        user = await self._db.transaction(access.get_user, job.user_id)
+        if user is None:
+            return RequestStopped(), RequestAccess.GONE
+        if self._execute is None:
+            # 没有对话（注入了别的对话处理器）：执行不了，按模型那边没做成处理。
+            if not await check():
+                return RequestStopped(), checked
+            logger.warning("没有能执行定时任务的对话模型，用户 %s 的定时任务没能完成", job.label)
+            return RequestFailed(), checked
+        task = RequestTask(user=user, content=job.item.content, set_at=job.set_at)
+        logger.info("开始执行用户 %s 的定时任务 #%s", job.label, job.item.reminder_id)
+        return await self._execute(task, check), checked
+
+    async def _deliver_job(
+        self, job: _Job, outcome: RequestAnswer | RequestFailed, progress: _Progress
+    ) -> _JobResult:
+        """发出定时任务的结果（调用方持有这个用户的锁，发送之前已经复查过一次），进度记在 `progress` 上。
+
+        做成了：各片（`RequestAnswer.parts`，Markdown 与纯文本按同一套边界切好）依次以 Markdown 主动消息发出；某一片
+        被平台明确拒绝 Markdown 时，从这一片起改发纯文本版，已经送达的不重发；说不准送达没有时不重发、就此停下。
+        第一片之后的每一次发送（含改发的纯文本）之前都复查，不通过就停下（已经发出的照常入账）。没做成：发一条纯文本
+        的说明。"""
+        openid = job.openid
+
+        async def deliver(
+            send: Callable[[str], Awaitable[Delivery]], text: str, *, last: bool = False
+        ) -> Delivery:
+            delivery = await progress.send(send, text)
+            if delivery is Delivery.SENT:
+                # 确认送达的这一刻（不是事务执行的时刻：数据库线程可能正忙）。最后一片送达就算发完了：之后等数据库时
+                # 被关停，收尾只落账、不记失败。
+                confirmed = int(self._clock())
+                progress.done = last
+                # 发送成功证明开关是「开」：持着用户的锁当场记下。收尾时（锁已放开）才记的话，会盖掉这期间用户关掉
+                # 开关的授权互动。
+                await self._write(self._proven, job.user_id, confirmed)
+            return delivery
+
+        def plain(text: str) -> Awaitable[Delivery]:
+            return self._timed(self._send, openid, text)
+
+        if isinstance(outcome, RequestFailed):
+            delivery = await deliver(plain, texts.request_failed(job.item.content), last=True)
+            return _JobResult(delivery, progress.attempted, failed=True)
+        send_markdown = self._send_markdown
+
+        def markdown(text: str) -> Awaitable[Delivery]:
+            assert send_markdown is not None
+            return self._timed(send_markdown, openid, text)
+
+        use_markdown = send_markdown is not None
+        attempted = False
+        for index, part in enumerate(outcome.parts):
+            last = index == len(outcome.parts) - 1
+            if use_markdown:
+                if attempted and (stopped := await self._stopped_by(job)) is not None:
+                    return _JobResult(Delivery.SENT, progress.attempted, stopped=stopped)
+                attempted = True
+                delivery = await deliver(markdown, part.markdown, last=last)
+                if delivery is Delivery.SENT:
+                    continue
+                if delivery is Delivery.UNKNOWN:
+                    return _JobResult(Delivery.UNKNOWN, progress.attempted)
+                logger.warning("用户 %s 的定时任务结果被平台拒绝 Markdown，改发纯文本", job.label)
+                use_markdown = False
+            if attempted and (stopped := await self._stopped_by(job)) is not None:
+                return _JobResult(Delivery.SENT, progress.attempted, stopped=stopped)
+            attempted = True
+            delivery = await deliver(plain, part.plain, last=last)
+            if delivery is Delivery.NOT_SENT:
+                # 前面几片已经送达时用户看到了一部分，不算「没发出」。
+                shown = progress.attempted
+                return _JobResult(Delivery.UNKNOWN if shown else Delivery.NOT_SENT, shown)
+            if delivery is Delivery.UNKNOWN:
+                return _JobResult(Delivery.UNKNOWN, progress.attempted)
+        return _JobResult(Delivery.SENT, progress.attempted)
+
+    async def _stopped_by(self, job: _Job) -> RequestAccess | None:
+        """发下一片之前复查：还能发时为 `None`，否则是不能发的原因。"""
+        checked = await self._db.transaction(request_access, job.user_id, self._admin_openid)
+        if checked is RequestAccess.OK:
+            return None
+        logger.info("用户 %s 的定时任务发到一半时复查不通过，不再发剩下的", job.label)
+        return checked
+
+    async def _timed(self, send: ProactiveSend, openid: str, text: str) -> Delivery:
+        """发一条主动消息，最多等 `send_timeout` 秒，超时按结果不明处理（不重试）。"""
+        try:
+            async with asyncio.timeout(self._send_timeout):
+                return await send(openid, text)
+        except TimeoutError:
+            return Delivery.UNKNOWN
+
+    async def _write[**P](
+        self,
+        fn: Callable[Concatenate[sqlite3.Connection, P], None],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> None:
+        """在事务里记下结果；写入不随取消撤掉。"""
+        writing = asyncio.ensure_future(self._db.transaction(fn, *args, **kwargs))
+        await asyncio.shield(writing)
+
+    def _log_job(self, job: _Job, result: _JobResult) -> None:
+        if result.stopped is not None:
+            logger.info(
+                "用户 %s 的定时任务结果发了 %d 条之后停下（%s）",
+                job.label,
+                len(result.shown),
+                result.stopped.value,
+            )
+            return
+        if result.failed:
+            if result.delivery is Delivery.SENT:
+                logger.warning("用户 %s 的定时任务没能完成，已经告诉了他", job.label)
+            else:
+                logger.warning(
+                    "用户 %s 的定时任务没能完成，说明也没能确认送达，记为失败", job.label
+                )
+            return
+        match result.delivery:
+            case Delivery.SENT:
+                logger.info("给用户 %s 发了定时任务的结果", job.label)
+            case Delivery.NOT_SENT:
+                logger.warning("给用户 %s 的定时任务结果被平台拒发，记为失败", job.label)
+            case Delivery.UNKNOWN:
+                logger.warning(
+                    "给用户 %s 的定时任务结果不确定是否送达，不重试，记为失败", job.label
+                )
 
     # ---- 事务里：同步，在数据库线程里执行 ----
 
@@ -1383,7 +1801,7 @@ class ReminderScheduler:
         # 存进失败记录与发出记录的副本：之后才显示，不用「今天」「明天」。
         return rule_text(trigger, self._timezone, now, relative=False)
 
-    def _plan(self, conn: sqlite3.Connection, user_id: int) -> _Plan | None:
+    def _plan(self, conn: sqlite3.Connection, user_id: int) -> _Dispatch | None:
         # 「现在」在事务里取：宽限、配额与 started_at 都按实际开始处理（开始发送）的时刻算，不按排队之前的。
         now = int(self._clock())
         user = access.get_user(conn, user_id)
@@ -1425,7 +1843,8 @@ class ReminderScheduler:
             return None
         grace = self._settings.grace_minutes * 60
         this_minute = now - now % 60
-        items: list[_Item] = []
+        messages: list[_Item] = []
+        requests: list[tuple[Reminder, _Item]] = []
         for reminder in due:
             assert reminder.next is not None
             caught = catch_up(
@@ -1436,16 +1855,23 @@ class ReminderScheduler:
                 now=now,
             )
             rule = self._rule(reminder.trigger, now)
+            request = reminder.action is ReminderAction.REQUEST
+            content = texts.request_failure_content(reminder.content) if request else None
 
             def fail(
-                first: int, last: int, times: int, reminder: Reminder = reminder, rule: str = rule
+                first: int,
+                last: int,
+                times: int,
+                reminder: Reminder = reminder,
+                rule: str = rule,
+                content: str | None = content,
             ) -> None:
                 record_failure(
                     conn,
                     user_id=user_id,
                     reminder_id=reminder.id,
                     reason=FailureReason.LATE,
-                    content=reminder.content,
+                    content=reminder.content if content is None else content,
                     rule=rule,
                     first_at=first,
                     last_at=last,
@@ -1462,30 +1888,66 @@ class ReminderScheduler:
             if caught.latest.at < this_minute and late > grace:
                 fail(caught.latest.at, caught.latest.at, 1)
             else:
-                items.append(
-                    _Item(
-                        reminder_id=reminder.id,
-                        content=reminder.content,
-                        rule=rule,
-                        fire_at=caught.latest.at,
-                        late=late,
-                        last=caught.following is None and _finite(reminder.trigger),
-                    )
+                item = _Item(
+                    reminder_id=reminder.id,
+                    content=reminder.content,
+                    rule=rule,
+                    fire_at=caught.latest.at,
+                    late=late,
+                    last=caught.following is None and _finite(reminder.trigger),
+                    request=request,
                 )
+                if request:
+                    requests.append((reminder, item))
+                else:
+                    messages.append(item)
             _advance(conn, reminder.id, caught.following, now)
-        if not items:
+        if not messages and not requests:
             logger.info("用户 %s 有提醒晚得太多，没有补发，记为失败", user.label)
             return None
-        hour = count_sends_since(conn, user_id, hour_start(now, self._timezone))
-        day = count_sends_since(conn, user_id, day_start(now, self._timezone))
-        if hour >= self._settings.hourly_limit or day >= self._settings.daily_limit:
-            self._fail_items(conn, user_id, items, FailureReason.RATE_LIMITED, now)
-            logger.warning("用户 %s 的提醒超过了频率上限，%d 条记为失败", user.label, len(items))
+        # 运行时的频率兜底：合并的普通提醒算一条，每个定时任务各算一条，按顺序计入这个小时与今天。
+        counts = {
+            Period.HOUR: count_sends_since(conn, user_id, hour_start(now, self._timezone)),
+            Period.DAY: count_sends_since(conn, user_id, day_start(now, self._timezone)),
+        }
+
+        def full() -> bool:
+            return (
+                counts[Period.HOUR] >= self._settings.hourly_limit
+                or counts[Period.DAY] >= self._settings.daily_limit
+            )
+
+        def take() -> None:
+            counts[Period.HOUR] += 1
+            counts[Period.DAY] += 1
+
+        plan: _Plan | None = None
+        if messages:
+            if full():
+                self._fail_items(conn, user_id, messages, FailureReason.RATE_LIMITED, now)
+                logger.warning(
+                    "用户 %s 的提醒超过了频率上限，%d 条记为失败", user.label, len(messages)
+                )
+            else:
+                plan = self._message_plan(conn, user, messages, now)
+                take()
+        jobs: list[_Job] = []
+        for reminder, item in requests:
+            job = self._job(conn, user, reminder, item, now, full)
+            if job is not None:
+                jobs.append(job)
+                take()
+        if plan is None and not jobs:
             return None
+        return _Dispatch(plan, tuple(jobs))
+
+    def _message_plan(
+        self, conn: sqlite3.Connection, user: User, items: Sequence[_Item], now: int
+    ) -> _Plan:
         send_id: int = conn.execute(
-            "INSERT INTO reminder_sends (user_id, status, started_at) VALUES (?, 'sending', ?)"
-            " RETURNING id",
-            (user_id, now),
+            "INSERT INTO reminder_sends (user_id, status, started_at, delivery_at)"
+            " VALUES (?, 'sending', ?, ?) RETURNING id",
+            (user.id, now, now),
         ).fetchone()[0]
         conn.executemany(
             "INSERT INTO reminder_send_items (send_id, position, reminder_id, content, rule, fire_at)"
@@ -1510,6 +1972,54 @@ class ReminderScheduler:
             send_id=send_id, openid=user.openid, label=user.label, text=text, items=tuple(items)
         )
 
+    def _job(
+        self,
+        conn: sqlite3.Connection,
+        user: User,
+        reminder: Reminder,
+        item: _Item,
+        now: int,
+        full: Callable[[], bool],
+    ) -> _Job | None:
+        """一个到期的定时任务能不能开始执行：管理员 `/pause` 中的记「服务暂停中」；超过提醒消息的频率上限或这个人今天
+        定时任务的次数上限（`request_daily_limit`，管理员不受限）的记「超过频率上限」；能执行的记下在途的发出记录（还
+        没开始发送，`delivery_at` 为空），与推进下一次在同一个事务里（至多执行一次）。"""
+        checked = request_access(conn, user.id, self._admin_openid)
+        if checked is RequestAccess.GONE:  # 不会发生：派发时已经按提醒的暂停跳过
+            return None
+        if checked is RequestAccess.PAUSED:
+            self._fail_items(conn, user.id, (item,), FailureReason.PAUSED, now)
+            logger.info("服务暂停中，用户 %s 的定时任务 #%d 不执行", user.label, reminder.id)
+            return None
+        limit = self._settings.request_daily_limit
+        if full() or (
+            user.openid != self._admin_openid
+            and count_requests_since(conn, user.id, day_start(now, self._timezone)) >= limit
+        ):
+            self._fail_items(conn, user.id, (item,), FailureReason.RATE_LIMITED, now)
+            logger.warning(
+                "用户 %s 的定时任务 #%d 超过了频率上限，记为失败", user.label, reminder.id
+            )
+            return None
+        send_id: int = conn.execute(
+            "INSERT INTO reminder_sends (user_id, status, started_at, action)"
+            " VALUES (?, 'sending', ?, 'request') RETURNING id",
+            (user.id, now),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO reminder_send_items (send_id, position, reminder_id, content, rule, fire_at)"
+            " VALUES (?, 0, ?, ?, ?, ?)",
+            (send_id, item.reminder_id, item.content, item.rule, item.fire_at),
+        )
+        return _Job(
+            send_id=send_id,
+            user_id=user.id,
+            openid=user.openid,
+            label=user.label,
+            item=item,
+            set_at=reminder.anchor_at,
+        )
+
     def _fail_items(
         self,
         conn: sqlite3.Connection,
@@ -1524,7 +2034,7 @@ class ReminderScheduler:
                 user_id=user_id,
                 reminder_id=item.reminder_id,
                 reason=reason,
-                content=item.content,
+                content=item.failure_content,
                 rule=item.rule,
                 first_at=item.fire_at,
                 now=now,
@@ -1532,11 +2042,7 @@ class ReminderScheduler:
 
     def _settle(self, conn: sqlite3.Connection, plan: _Plan, delivery: Delivery) -> None:
         now = int(self._clock())
-        status = {
-            Delivery.SENT: SendStatus.SENT,
-            Delivery.NOT_SENT: SendStatus.REJECTED,
-            Delivery.UNKNOWN: SendStatus.UNKNOWN,
-        }[delivery]
+        status = _SEND_STATUSES[delivery]
         cursor = conn.execute(
             "UPDATE reminder_sends SET status = ?, finished_at = ? WHERE id = ? AND status = 'sending'",
             (status.value, now, plan.send_id),
@@ -1556,6 +2062,107 @@ class ReminderScheduler:
             case Delivery.UNKNOWN:
                 self._fail_items(conn, user_id, plan.items, FailureReason.MAYBE_LOST, now)
 
+    def _begin_delivery(self, conn: sqlite3.Connection, job: _Job, failed: bool) -> RequestAccess:
+        """发送之前（持有用户的锁）复查；能发就记下开始发送的时刻与发的是回答还是说明（`failed`），之后被取消或重启时
+        据此记「可能没送到」或「没能完成」。"""
+        checked = request_access(conn, job.user_id, self._admin_openid)
+        if checked is RequestAccess.OK:
+            conn.execute(
+                "UPDATE reminder_sends SET delivery_at = ?, outcome = ? WHERE id = ? AND status = 'sending'",
+                (int(self._clock()), "failed" if failed else "answer", job.send_id),
+            )
+        return checked
+
+    def _abort_job(self, conn: sqlite3.Connection, job: _Job, checked: RequestAccess) -> None:
+        """执行中途复查不通过：什么都没发，删掉在途的发出记录（不计入频率）。`/pause` 中的记「服务暂停中」；不能再用的
+        （停用、删好友、没有授权）不记失败，同提醒的暂停。"""
+        now = int(self._clock())
+        cursor = conn.execute(
+            "DELETE FROM reminder_sends WHERE id = ? AND status = 'sending'", (job.send_id,)
+        )
+        if cursor.rowcount != 1:
+            return
+        if checked is RequestAccess.PAUSED:
+            self._fail_items(conn, job.user_id, (job.item,), FailureReason.PAUSED, now)
+            logger.info("服务暂停中，用户 %s 的定时任务停下，记为失败", job.label)
+        else:
+            logger.info("用户 %s 已不能使用对话，定时任务停下", job.label)
+
+    def _interrupt_job(
+        self, conn: sqlite3.Connection, job: _Job, progress: _Snapshot, otherwise: FailureReason
+    ) -> None:
+        """执行中被取消（关停）或出了意外，按发送的进度收尾（已经收过尾的不再记）：
+        - 有一次发送在途、结果不明：记结果不明，存确认送达的各片与在途的那片；
+        - 有确认送达的片：记发出，存它们（最后一片或说明已经送达时就是发完了，不记失败）；
+        - 一片都没发出去：删掉在途的发出记录（不计入频率）。
+        后两种之外都记失败，原因见 `_interrupted()`（`otherwise` 是要发回答、没有在途的发送时的原因）。"""
+        now = int(self._clock())
+        in_flight = progress.pending is not None
+        if in_flight or progress.shown:
+            status = SendStatus.UNKNOWN if in_flight else SendStatus.SENT
+            cursor = conn.execute(
+                "UPDATE reminder_sends SET status = ?, finished_at = ? WHERE id = ? AND status = 'sending'",
+                (status.value, now, job.send_id),
+            )
+            if cursor.rowcount != 1:
+                return
+            conn.execute(
+                "UPDATE reminder_send_items SET result = ? WHERE send_id = ?",
+                ("".join(progress.attempted), job.send_id),
+            )
+            if progress.done:
+                return  # 最后一片（或说明）已经确认送达：发完了，只落账
+        else:
+            cursor = conn.execute(
+                "DELETE FROM reminder_sends WHERE id = ? AND status = 'sending'", (job.send_id,)
+            )
+            if cursor.rowcount != 1:
+                return
+        reason = _interrupted(progress.failed, in_flight, otherwise)
+        self._fail_items(conn, job.user_id, (job.item,), reason, now)
+
+    def _proven(self, conn: sqlite3.Connection, user_id: int, confirmed: int) -> None:
+        """发送成功的证据，按确认送达的时刻 `confirmed` 计（`record_proven_on()`：减 60 秒作水位）。"""
+        record_proven_on(conn, user_id, confirmed)
+
+    def _note_failed(self, conn: sqlite3.Connection, job: _Job) -> None:
+        """模型那边没做成：发送之前就记下要发的是说明，重启时还在途的按「没能完成」记。"""
+        conn.execute(
+            "UPDATE reminder_sends SET outcome = 'failed' WHERE id = ? AND status = 'sending'",
+            (job.send_id,),
+        )
+
+    def _settle_job(self, conn: sqlite3.Connection, job: _Job, result: _JobResult) -> None:
+        """记下定时任务发送的结果与实际发出的内容。模型那边没做成时：说明确认送达就不记失败，否则记「没能完成」。"""
+        now = int(self._clock())
+        cursor = conn.execute(
+            "UPDATE reminder_sends SET status = ?, finished_at = ? WHERE id = ? AND status = 'sending'",
+            (_SEND_STATUSES[result.delivery].value, now, job.send_id),
+        )
+        if cursor.rowcount != 1:
+            return
+        if result.text is not None:
+            conn.execute(
+                "UPDATE reminder_send_items SET result = ? WHERE send_id = ?",
+                (result.text, job.send_id),
+            )
+        # 发送成功的证据已在确认送达时记下（`_deliver_job()`）。
+        if result.stopped is RequestAccess.PAUSED:
+            # 发到中途遇上 `/pause`：已发出的照常入账，剩下的不发，记「服务暂停中」；停用、删好友的不另记失败。
+            self._fail_items(conn, job.user_id, (job.item,), FailureReason.PAUSED, now)
+            return
+        if result.failed:
+            if result.delivery is not Delivery.SENT:
+                self._fail_items(conn, job.user_id, (job.item,), FailureReason.REQUEST_FAILED, now)
+            return
+        match result.delivery:
+            case Delivery.SENT:
+                pass
+            case Delivery.NOT_SENT:
+                self._fail_items(conn, job.user_id, (job.item,), FailureReason.SEND_ERROR, now)
+            case Delivery.UNKNOWN:
+                self._fail_items(conn, job.user_id, (job.item,), FailureReason.MAYBE_LOST, now)
+
     def _relocate(self, reminder: Reminder, current: Occurrence) -> Occurrence | None:
         try:
             old = ZoneInfo(reminder.timezone)
@@ -1567,11 +2174,18 @@ class ReminderScheduler:
             reminder.trigger, old, self._timezone, anchor=reminder.anchor_at, current=current
         )
 
-    def _recover(self, conn: sqlite3.Connection, now: int) -> tuple[int, int]:
-        lost = conn.execute(
-            "SELECT id, user_id FROM reminder_sends WHERE status = 'sending' ORDER BY id"
+    def _recover(self, conn: sqlite3.Connection, now: int) -> tuple[int, int, int]:
+        pending = conn.execute(
+            "SELECT id, user_id, action, delivery_at, outcome FROM reminder_sends"
+            " WHERE status = 'sending' ORDER BY id"
         ).fetchall()
-        for send in lost:
+        lost = late = 0
+        for send in pending:
+            request = send["action"] == ReminderAction.REQUEST.value
+            # 还在跑模型、没开始发送的定时任务：什么都没发出，删掉发出记录，按迟到记；其余按结果不明记（定时任务发的
+            # 是模型没做成时的说明的，记「没能完成」，同关停时）。
+            started = not request or send["delivery_at"] is not None
+            reason = _interrupted(send["outcome"] == "failed", started)  # 开始发了就按结果不明
             for item in conn.execute(
                 "SELECT reminder_id, content, rule, fire_at FROM reminder_send_items"
                 " WHERE send_id = ? ORDER BY position",
@@ -1581,16 +2195,23 @@ class ReminderScheduler:
                     conn,
                     user_id=send["user_id"],
                     reminder_id=item["reminder_id"],
-                    reason=FailureReason.MAYBE_LOST,
-                    content=item["content"],
+                    reason=reason,
+                    content=texts.request_failure_content(item["content"])
+                    if request
+                    else item["content"],
                     rule=item["rule"],
                     first_at=item["fire_at"],
                     now=now,
                 )
-            conn.execute(
-                "UPDATE reminder_sends SET status = 'unknown', finished_at = ? WHERE id = ?",
-                (now, send["id"]),
-            )
+            if started:
+                conn.execute(
+                    "UPDATE reminder_sends SET status = 'unknown', finished_at = ? WHERE id = ?",
+                    (now, send["id"]),
+                )
+                lost += 1
+            else:
+                conn.execute("DELETE FROM reminder_sends WHERE id = ?", (send["id"],))
+                late += 1
         moved = 0
         for row in conn.execute(
             f"SELECT {_REMINDER_COLUMNS} FROM reminders"  # noqa: S608  只拼列名常量
@@ -1606,4 +2227,11 @@ class ReminderScheduler:
                 "UPDATE reminders SET timezone = ? WHERE id = ?", (self._timezone.key, reminder.id)
             )
             moved += 1
-        return len(lost), moved
+        return lost, late, moved
+
+
+_SEND_STATUSES = {
+    Delivery.SENT: SendStatus.SENT,
+    Delivery.NOT_SENT: SendStatus.REJECTED,
+    Delivery.UNKNOWN: SendStatus.UNKNOWN,
+}

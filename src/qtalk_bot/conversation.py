@@ -281,6 +281,7 @@ from .config import (
     AttachmentSettings,
     ChatSettings,
     ImageGenerationSettings,
+    ModelSettings,
     ReminderSettings,
     WebImageSettings,
 )
@@ -319,6 +320,7 @@ from .gate import Delivery
 from .imagegen import GeneratedImage as ImageResult
 from .imagegen import ImageGenerator
 from .journal import (
+    CURRENT_TURN,
     DECISION_USAGE_MODEL,
     NOTICE_DELIVERIES,
     Ending,
@@ -344,6 +346,7 @@ from .llm import (
     Modality,
     ModelError,
     Provider,
+    Role,
     SearchProgress,
     SearchStage,
     TextDelta,
@@ -381,7 +384,14 @@ from .process import (
     Sleep,
     Timer,
 )
-from .prompt import Memory, ReminderBrief, ReminderEntry, ReminderSent
+from .prompt import (
+    Memory,
+    ReminderBrief,
+    ReminderEntry,
+    ReminderSent,
+    request_mark,
+    request_system_prompt,
+)
 from .routing import (
     LATEST_CHARS,
     DecisionRecord,
@@ -393,7 +403,14 @@ from .routing import (
     TopicQuery,
 )
 from .sends import Sending, SendKind, SendLog, SentRecord
-from .splitting import Cut, Piece, StreamSplitter
+from .splitting import (
+    SPLIT_HARD_BYTES,
+    SPLIT_SOFT_BYTES,
+    Cut,
+    Piece,
+    StreamSplitter,
+    split_limited,
+)
 from .storage import Database
 from .triggers import Once
 from .web_images import (
@@ -428,6 +445,14 @@ GRACE_SECONDS = 3.0  # 被取消后收拢后台任务（在途的分片、结束
 PROCESS_SETTLE_SECONDS = 2.0
 # 一轮回复要在这个时刻之前送达：从回复所挂的那条用户消息记进流水时算起。QQ 单聊被动回复的有效期约 60 分钟
 # （pyqbot 的 errata：实测 55 分钟后仍能回复），留 5 分钟给超时之后发说明、结束流式消息，以及两边时钟的误差。
+REQUEST_PART_BYTES = SPLIT_HARD_BYTES
+"""定时任务的结果每一片（一条主动消息）最多这么多字节（UTF-8），与流式回答分条的硬上限相同。"""
+MAX_REQUEST_PARTS = 6
+"""一次定时任务的结果最多发这么多片（条主动消息），再多的不发，末尾写明。"""
+REQUEST_FENCE_RESERVE = 64
+"""切定时任务的结果时，除头尾之外再给补上的闭合围栏留的字节数。"""
+REQUEST_MIN_BUDGET = 1000
+"""切定时任务的结果时，正文每片的字节预算最少收紧到这么多，再不行就不再收紧。"""
 REPLY_DEADLINE_SECONDS = 55 * 60
 # 每次模型调用至少给这么久：离截止点不到这么久时不再换备用模型（高推理加搜索，一分钟内很难写出有用的回答），
 # 第一次调用的总时限也不短于它（宁可略微越过留出的余量，也给用户一次机会）。
@@ -1749,6 +1774,144 @@ class Conversation:
             minutes=minutes,
             replacing=None if pending.replaces is None else pending.replaces.content,
         )
+
+    async def run_request(
+        self, task: reminders.RequestTask, check: reminders.RequestCheck
+    ) -> reminders.RequestOutcome:
+        """到点执行一个定时任务（`reminders.ReminderScheduler` 调用；不持有这个用户的锁，模型可能要跑几分钟，不能挡住
+        他自己的聊天），交回要发的回答。符合 `reminders.RequestExecutor`。
+
+        - **复查**：开始执行前、发 Decisions 请求之前（读历史与档案之后）、每一个对话模型（含第一个与备用模型）组装
+          好请求之后调用之前调用 `check()`，不通过就停下（`RequestStopped`），不再调用模型。发送之前（每一片）的复查
+          由调度器做。
+        - **选模型**：只问选模型那一道题（`Router.select(model_only=True)`），输入照平时的格式（最近
+          `[decisions].history_turns` 轮加任务文字），不考虑沿用上一轮；没有决策、只有一个模型、决策失败时用默认模型。
+          选出的模型没做成时照常换它的备用模型。
+        - **上下文**：`prompt.request_system_prompt()`（分话题时带这个用户的档案，同平时一轮对话）、这个用户最近
+          `[chat].history_turns` 轮（不分话题，只带文字版，历史里的发送时间标记照常加），最后一条用户消息是
+          `prompt.request_mark()` 换行接任务文字。历史与档案只取 `task.user` 的。
+        - **调用**：不声明任何函数，服务商内置的搜索按模型的 `search` 照常带上；读流用对话的 `_consume()`，时限是
+          `[chat].idle_timeout_seconds` 与 `timeout_seconds`（没有被动回复的截止点），只收集完整的文字与引用。
+        - **结果**：切成不超过长度上限的各片，每片有 Markdown 与纯文本两种写法（`_request_answer()`）；网上的图片
+          一律写成说明文字；有引用时末尾接「来源」，没写完时接上说明。主、备都失败、超时、只有空白或被拦截时是
+          `RequestFailed`。
+        - **记账**：决策记录与用量照常记，`message_id` 为空，对话模型的用量用途是 `request`；被取消时也照记，取消照常
+          传播。
+        """
+        user = task.user
+        if not await check():
+            return reminders.RequestStopped()
+        context = await self._db.transaction(self._request_context, user)
+        selection = self._router.select(
+            context.decision_history, task.content, None, label=user.label, model_only=True
+        )
+        attempts: list[_Attempt] = []
+        run: _Run | None = None
+        try:
+            # 读历史与档案也要等数据库：发 Decisions 请求之前再复查一次（输入里有历史与任务文字）。
+            if selection.deciding and not await check():
+                logger.info("用户 %s 已不能执行定时任务，不再调用决策", user.label)
+                return reminders.RequestStopped()
+            chosen = await selection.run()
+            set_at = datetime.fromtimestamp(task.set_at, self._timezone)
+            current = [
+                HistoryEntry(
+                    Role.USER, f"{request_mark(set_at)}\n{task.content}", turns_ago=CURRENT_TURN
+                )
+            ]
+            now = datetime.fromtimestamp(context.now, self._timezone)
+            persona, profile, bot_name = self._settings.persona, context.profile, self._bot_name
+
+            def system(model: ModelSettings) -> str:
+                return request_system_prompt(
+                    persona,
+                    now,
+                    persona_extra=model.persona_extra,
+                    profile=profile,
+                    bot_name=bot_name,
+                )
+
+            builder = RequestBuilder(
+                None,  # 不读任何原件：历史里只带文字版
+                media_dir=user.media_dir,
+                persona=persona,
+                now=now,
+                history=context.history,
+                current=current,
+                image_turns=0,
+                max_output_tokens=self._settings.max_output_tokens,
+                models=self._router.models,
+                system=system,
+            )
+            for model in self._chain(chosen, current):
+                built = await builder.build(self._router.model(model.name))
+                # 每一个对话模型（含第一个与备用模型）都在组装好请求之后、调用之前复查。
+                if not await check():
+                    logger.info("用户 %s 已不能执行定时任务，不再调用对话模型", user.label)
+                    return reminders.RequestStopped()
+                run = _Run(model)
+                await self._consume(
+                    model,
+                    built.request,
+                    run,
+                    _collector(run),
+                    total=self._settings.timeout_seconds,
+                )
+                attempt, run = run.attempt(), None
+                attempts.append(attempt)
+                if attempt.has_answer:
+                    return _request_answer(task.content, attempt)
+                logger.warning(
+                    "模型 %s 没能完成用户 %s 的定时任务（%s）",
+                    model.name,
+                    user.label,
+                    attempt.ending.value,
+                )
+            return reminders.RequestFailed()
+        except asyncio.CancelledError:
+            if run is not None:
+                attempts.append(run.attempt(Ending.CANCELLED))
+            raise
+        finally:
+            # shield：被取消时决策与用量照样写入，且只写一次。
+            writing = asyncio.ensure_future(
+                self._db.transaction(
+                    self._record_request, user, tuple(selection.records), tuple(attempts)
+                )
+            )
+            await asyncio.shield(writing)
+
+    def _request_context(self, conn: sqlite3.Connection, user: User) -> _RequestContext:
+        """定时任务的上下文（同一个事务里，一律只取这个用户的）：不分话题的最近几轮、决策题目里的历史、档案（分话题
+        时，同平时一轮对话）与现在的时刻。"""
+        row = conn.execute(
+            "SELECT coalesce(max(id), 0) + 1 FROM messages WHERE user_id = ?", (user.id,)
+        ).fetchone()
+        before = int(row[0])
+        history = journal.recent_history(conn, user.id, before, self._settings.history_turns)
+        decisions: list[HistoryEntry] = []
+        if self._router.deciding:
+            decisions = decision_history(
+                journal.recent_history(conn, user.id, before, self._router.history_turns)
+            )
+        profile = ""
+        if self._router.topics is not None:
+            # 与平时一轮对话相同：分话题时系统提示词里放档案（见 `_topic_context()`）。
+            found = profiles.get_profile(conn, user.id)
+            profile = "" if found is None else found.content
+        return _RequestContext(self._clock(), history, decisions, profile)
+
+    def _record_request(
+        self,
+        conn: sqlite3.Connection,
+        user: User,
+        decisions: Sequence[DecisionRecord],
+        attempts: Sequence[_Attempt],
+    ) -> None:
+        """定时任务的记账：决策记录与决策的用量、每次对话模型调用的用量（用途 `request`），都不挂用户消息。"""
+        now = int(self._clock())
+        _record_decisions(conn, user.id, None, decisions, now)
+        _record_usage(conn, user.id, None, attempts, now, purpose=UsagePurpose.REQUEST)
 
     async def drain(self) -> None:
         """关停时调用：等所有在途的轮次结束（含被取消后的收尾与记账）。"""
@@ -3565,9 +3728,11 @@ def _title_text(current: Sequence[HistoryEntry]) -> str:
 def _record_usage(
     conn: sqlite3.Connection,
     user_id: int,
-    message_id: int,
+    message_id: int | None,
     attempts: Sequence[_Attempt],
     now: int,
+    *,
+    purpose: UsagePurpose = UsagePurpose.CHAT,
 ) -> None:
     for attempt in attempts:
         usage = attempt.usage
@@ -3583,13 +3748,14 @@ def _record_usage(
             searches=None if usage is None else usage.searches,
             cached_input_tokens=None if usage is None else usage.cached_input_tokens,
             now=now,
+            purpose=purpose,
         )
 
 
 def _record_decisions(
     conn: sqlite3.Connection,
     user_id: int,
-    message_id: int,
+    message_id: int | None,
     records: Sequence[DecisionRecord],
     now: int,
 ) -> None:
@@ -3626,6 +3792,95 @@ def _record_decisions(
         now=now,
         purpose=UsagePurpose.DECISION,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestContext:
+    """执行定时任务时在事务里取到的东西（只属于这个用户）。"""
+
+    now: float
+    history: list[HistoryEntry] = field(repr=False)
+    decision_history: list[HistoryEntry] = field(repr=False)  # 附件已写成简短的标记
+    profile: str = field(repr=False)  # 分话题时这个用户的档案（同平时一轮对话）；没有时为空串
+
+
+def _collector(run: _Run) -> Callable[[str], Awaitable[None]]:
+    """读流时只把文字收进这次调用（定时任务不流式发送）。"""
+
+    async def sink(text: str) -> None:
+        run.parts.append(text)
+
+    return sink
+
+
+def _request_answer(content: str, attempt: _Attempt) -> reminders.RequestAnswer:
+    """定时任务的回答写成要发的各片。
+
+    原文（模型的回答）先按 `splitting.split_limited()` 切开（段落、行边界，必要时字符边界），至多
+    `MAX_REQUEST_PARTS` 片，再多的不发，切的工作量也就有上界。每一片各自写成 Markdown 与纯文本两种写法，所以两者的
+    边界相同，平台拒绝某一片的 Markdown 时可以只从那一片起改发纯文本：
+    - Markdown：经 `ImageScanner`（内部先过 `MarkdownGuard`），网上的图片一律写成说明文字；
+    - 纯文本：原文，图片同样写成说明文字（`_without_images()`）。
+    第一片前面是「定时任务：」那一行（两种写法），最后一片后面先闭合没闭合的代码围栏，再接「来源」与没写完的说明；
+    片数到了上限、后面还有时，最后一片末尾另起一行写 `texts.REQUEST_TRUNCATED`。给头尾留出余量后切；某一片写好之后仍超过 `REQUEST_PART_BYTES`（Markdown 的处理让它变长了）就把余量收紧重切。"""
+    notice = _notice(attempt.ending)
+    ending = "" if notice is None else f"\n\n{notice}"
+    heads = (texts.request_message(content, ""), texts.request_message_plain(content, ""))
+    tails = (
+        citations.markdown_section(attempt.sources) + ending,
+        citations.plain_section(attempt.sources) + ending,
+    )
+    truncated = f"\n\n{texts.REQUEST_TRUNCATED}"
+    reserve = (
+        max(map(_bytes, heads))
+        + max(map(_bytes, tails))
+        + _bytes(truncated)
+        + REQUEST_FENCE_RESERVE
+    )
+    budget = REQUEST_PART_BYTES - reserve
+    while True:
+        soft = budget * SPLIT_SOFT_BYTES // SPLIT_HARD_BYTES
+        split = split_limited(attempt.text, max_parts=MAX_REQUEST_PARTS, soft=soft, hard=budget)
+        chunks = split.parts or [""]
+        last = (tails[0] + truncated, tails[1] + truncated) if split.truncated else tails
+        parts = [
+            _request_part(
+                chunk, heads if index == 0 else None, last if index == len(chunks) - 1 else None
+            )
+            for index, chunk in enumerate(chunks)
+        ]
+        too_long = any(
+            max(_bytes(part.markdown), _bytes(part.plain)) > REQUEST_PART_BYTES for part in parts
+        )
+        if not too_long or budget <= REQUEST_MIN_BUDGET:
+            if too_long:
+                logger.warning("定时任务的结果切不到长度上限以内，交给平台去拆")
+            if split.truncated:
+                logger.warning("定时任务的结果超过 %d 片，后面的不发", MAX_REQUEST_PARTS)
+            return reminders.RequestAnswer(tuple(parts))
+        budget = max(REQUEST_MIN_BUDGET, budget * 3 // 4)
+
+
+def _request_part(
+    chunk: str, head: tuple[str, str] | None, tail: tuple[str, str] | None
+) -> reminders.RequestPart:
+    """一片原文写成 Markdown 与纯文本两种写法（见 `_request_answer()`）；`head`、`tail` 是（Markdown，纯文本）。"""
+    scanner = ImageScanner()
+    markdown = "".join(
+        item if isinstance(item, str) else fallback_text(item.alt)
+        for item in (*scanner.feed(chunk), *scanner.finish())
+    )
+    markdown += scanner.guard.closing_fence()  # 切点处已经闭合；只有最后一片可能停在代码块里
+    plain = _without_images(chunk)
+    if head is not None:
+        markdown, plain = head[0] + markdown, head[1] + plain
+    if tail is not None:
+        markdown, plain = markdown + tail[0], plain + tail[1]
+    return reminders.RequestPart(markdown, plain)
+
+
+def _bytes(text: str) -> int:
+    return len(text.encode())
 
 
 def _without_images(text: str) -> str:

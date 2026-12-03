@@ -161,6 +161,8 @@ DEFAULT_REMINDER_GRACE_MINUTES = 30
 MAX_REMINDER_GRACE_MINUTES = 24 * 60
 DEFAULT_REMINDER_RETENTION_DAYS = 3
 MAX_REMINDER_RETENTION_DAYS = 365
+DEFAULT_REMINDER_REQUEST_DAILY_LIMIT = 10
+MAX_REMINDER_REQUEST_DAILY_LIMIT = 1000
 
 type GeminiImageSize = Literal["512", "1K", "2K", "4K"]
 """Gemini 出图的分辨率（Interactions API `response_format.image_size` 的取值）。"""
@@ -628,6 +630,8 @@ class ReminderSettings:
         daily_limit: 每人每个自然日（配置的时区）最多收到几条提醒消息，计法同上。
         grace_minutes: 停机等原因晚了这么多分钟以内的照发（注明晚了多久），更晚的不发、记失败。
         retention_days: 发完或取消的提醒、已告知的失败记录过这么多天删掉。
+        request_daily_limit: 每人每个自然日（配置的时区）最多开始执行几个定时任务（到点调用一次模型）；0 表示只有
+            管理员能用，管理员不受限。
     """
 
     enabled: bool = True
@@ -636,6 +640,7 @@ class ReminderSettings:
     daily_limit: int = DEFAULT_REMINDER_DAILY_LIMIT
     grace_minutes: int = DEFAULT_REMINDER_GRACE_MINUTES
     retention_days: int = DEFAULT_REMINDER_RETENTION_DAYS
+    request_daily_limit: int = DEFAULT_REMINDER_REQUEST_DAILY_LIMIT
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1004,6 +1009,13 @@ def _parse_reminders(table: _Table) -> ReminderSettings | None:
     retention = _positive_int(
         table, "retention_days", DEFAULT_REMINDER_RETENTION_DAYS, MAX_REMINDER_RETENTION_DAYS
     )
+    requests = _bounded_int(
+        table,
+        "request_daily_limit",
+        DEFAULT_REMINDER_REQUEST_DAILY_LIMIT,
+        0,
+        MAX_REMINDER_REQUEST_DAILY_LIMIT,
+    )
     table.finish()
     if hourly is not None and daily is not None and hourly > daily:
         table.problem("hourly_limit", "不能大于 daily_limit")
@@ -1015,6 +1027,7 @@ def _parse_reminders(table: _Table) -> ReminderSettings | None:
         or daily is None
         or grace is None
         or retention is None
+        or requests is None
     ):
         return None
     return ReminderSettings(
@@ -1024,6 +1037,7 @@ def _parse_reminders(table: _Table) -> ReminderSettings | None:
         daily_limit=daily,
         grace_minutes=grace,
         retention_days=retention,
+        request_daily_limit=requests,
     )
 
 

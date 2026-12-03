@@ -18,6 +18,7 @@ from qtalk_bot.prompt import (
     REFERABLE_GUIDE,
     REMINDER_GUIDE,
     REMINDER_NOTICE,
+    REQUEST_GUIDE,
     SENT_TIME_GUIDE,
     SUMMARY_FORMAT,
     TOPIC_GUIDE,
@@ -31,6 +32,8 @@ from qtalk_bot.prompt import (
     format_guide,
     identity_line,
     memory_data,
+    request_mark,
+    request_system_prompt,
     sent_time_mark,
     system_prompt,
 )
@@ -367,3 +370,34 @@ def test_bot_name_is_cleaned_before_it_goes_into_the_prompt(
         else f"你叫「{cleaned}」，是 QQ 上的一个聊天助手。"
     )
     assert identity_line(raw) == expected
+
+
+# ---- 定时任务 ----
+
+
+def test_request_system_prompt_has_only_what_a_scheduled_task_needs() -> None:
+    now = datetime(2026, 12, 1, 21, 40, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    plain = request_system_prompt("说话简洁。", now, bot_name="小助手")
+    with_profile = request_system_prompt(
+        "说话简洁。", now, persona_extra="少用感叹号。", profile="称呼：小王"
+    )
+
+    sections = plain.split("\n\n")
+    assert sections[0] == "你叫「小助手」，是 QQ 上的一个聊天助手。"
+    assert sections[1] == "说话简洁。"
+    assert REQUEST_GUIDE in sections
+    # 附件标记的说明与平时一样，紧跟格式说明、在发送时间标记的说明之前。
+    assert sections.index(ATTACHMENT_GUIDE) == sections.index(SENT_TIME_GUIDE) - 1
+    assert sections.index(ATTACHMENT_GUIDE) > sections.index("说话简洁。")
+    assert sections[-1] == "当前时间：2026-12-01 21:40（星期二，Asia/Shanghai）。"
+    assert PROFILE_NOTICE not in plain
+    assert "少用感叹号。" in with_profile
+    assert PROFILE_NOTICE in with_profile
+    assert with_profile.index(REQUEST_GUIDE) < with_profile.index(PROFILE_NOTICE)
+    assert '{"profile": "称呼：小王"}' in with_profile
+
+
+def test_request_mark_writes_when_the_task_was_set() -> None:
+    moment = datetime(2026, 12, 1, 21, 40, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert request_mark(moment) == "[定时任务：用户在 2026-12-01 21:40 设好、到点由系统代为发出]"

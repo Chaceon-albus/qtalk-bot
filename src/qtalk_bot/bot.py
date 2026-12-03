@@ -434,15 +434,25 @@ class AdminAlertSender:
 
 
 class ProactiveSender:
-    """以纯文本主动消息发给用户（`client.users.send_message()`，不带 `reply_to`），符合 `reminders.ProactiveSend`。
-    不抛异常：平台明确拒绝是 `NOT_SENT`，说不准是 `UNKNOWN`（按 `is_rejection()` 分）。时限由调用方控制。"""
+    """以纯文本主动消息发给用户（`client.users.send_message()`，不带 `reply_to`），符合 `reminders.ProactiveSend`；
+    `markdown()` 发 Markdown 的主动消息（定时任务的结果），签名相同。不抛异常：平台明确拒绝是 `NOT_SENT`，说不准是
+    `UNKNOWN`（按 `is_rejection()` 分）。时限由调用方控制。"""
 
     def __init__(self, client: pyqbot.Client) -> None:
         self._client = client
 
     async def __call__(self, openid: str, text: str) -> Delivery:
+        return await self._send(openid, text, markdown=False)
+
+    async def markdown(self, openid: str, text: str) -> Delivery:
+        return await self._send(openid, text, markdown=True)
+
+    async def _send(self, openid: str, text: str, *, markdown: bool) -> Delivery:
         try:
-            await self._client.users.send_message(openid, text)
+            if markdown:
+                await self._client.users.send_message(openid, markdown=text)
+            else:
+                await self._client.users.send_message(openid, text)
         except pyqbot.QQBotError as exc:
             logger.warning("主动消息没能确认发出：%s", _describe(exc))
             return Delivery.NOT_SENT if is_rejection(exc) else Delivery.UNKNOWN

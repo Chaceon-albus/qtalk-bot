@@ -411,8 +411,13 @@ class RequestBuilder:
         reminders: ReminderBrief | None = None,
         web_images_possible: bool = False,
         bot_name: str | None = None,
+        system: Callable[[ModelSettings], str] | None = None,
     ) -> None:
+        """`system` 不为空时，系统提示词由它按模型写（到点执行定时任务时，见 `prompt.request_system_prompt()`），
+        不再按 `prompt.system_prompt()` 组装，`memory`、`drawing_possible`、`reminders`、`web_images_possible` 与
+        `bot_name` 都不再用到。"""
         self._store = store
+        self._system = system
         self._media_dir = media_dir  # 这个用户的附件目录名
         self._persona = persona
         self._now = now
@@ -474,7 +479,9 @@ class RequestBuilder:
                 parts = _merge((*previous.parts, TextPart("\n"), *parts))
             messages.append(Message(entry.role, parts))
         request = ChatRequest(
-            system=system_prompt(
+            system=self._system(model)
+            if self._system is not None
+            else system_prompt(
                 self._persona,
                 self._now,
                 persona_extra=model.persona_extra,

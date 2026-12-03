@@ -85,6 +85,7 @@ class UsagePurpose(StrEnum):
     DESCRIBE = "describe"  # 给图片写描述、给 PDF 写摘要
     MEMORY = "memory"  # 给话题写标题与摘要
     IMAGE = "image"  # 出图（含改图），一次一行
+    REQUEST = "request"  # 到点执行定时任务时对话模型的调用（`reminders.py`），挂不到用户消息上
 
 
 DECISION_USAGE_MODEL = "decisions"

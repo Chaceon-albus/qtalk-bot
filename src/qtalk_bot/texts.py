@@ -471,6 +471,7 @@ def format_tokens(count: int) -> str:
 
 _USAGE_PURPOSES: tuple[tuple[UsagePurpose, str, str], ...] = (
     (UsagePurpose.CHAT, "对话", "次"),
+    (UsagePurpose.REQUEST, "定时任务", "次"),  # 到点执行定时任务时对话模型的调用
     (UsagePurpose.DECISION, "决策", "次"),
     (UsagePurpose.DESCRIBE, "附件描述与摘要", "次"),  # 图片的描述与 PDF 的摘要
     (UsagePurpose.MEMORY, "话题摘要", "次"),
@@ -769,6 +770,8 @@ REMINDER_REASON_LATE = "机器人当时没在运行或太忙"
 REMINDER_REASON_SEND_ERROR = "发送出错"
 REMINDER_REASON_RATE_LIMITED = "超过频率上限"
 REMINDER_REASON_MAYBE_LOST = "可能没送到"
+REMINDER_REASON_PAUSED = "服务暂停中"
+REMINDER_REASON_REQUEST_FAILED = "没能完成"
 
 REMINDER_RETRY_HINT = "还需要的话，可以让我重新设。"
 """失败通知末尾的一句。"""
@@ -915,6 +918,36 @@ def reminder_message(items: Sequence[MessageItem], sent_at: str) -> str:
         return f"提醒：{item.content}{notes(item)}\n{sent_at}"
     lines = [f"- {_one_line(item.content)}{notes(item)}" for item in items]
     return "提醒：\n" + "\n".join(lines) + f"\n{sent_at}"
+
+
+# ---- 定时任务（到点执行一个请求） ----
+
+REQUEST_NAME = "定时任务"
+"""对用户显示的名字。"""
+
+
+def request_failure_content(content: str) -> str:
+    """定时任务在失败记录里的内容副本：失败通知里与普通提醒列在一起，前面写明是定时任务。"""
+    return f"{REQUEST_NAME}：{_one_line(content)}"
+
+
+def request_message(content: str, body: str) -> str:
+    """定时任务的结果（Markdown 主动消息）：第一行「**定时任务**：」加任务文字（转义、压成一行），空一行接回答。"""
+    return f"**{REQUEST_NAME}**：{escape_markdown(_one_line(content))}\n\n{body}"
+
+
+def request_message_plain(content: str, body: str) -> str:
+    """平台拒绝 Markdown 时改发的纯文本版：第一行「定时任务：」加任务文字（不转义），空一行接回答。"""
+    return f"{REQUEST_NAME}：{_one_line(content)}\n\n{body}"
+
+
+REQUEST_TRUNCATED = "内容太长，后面的没有发出。"
+"""定时任务的结果超过片数上限时，接在最后一片末尾（另起一行）的说明。"""
+
+
+def request_failed(content: str) -> str:
+    """定时任务的模型那边没做成（主、备都失败、超时、只有空白、被拦截）时当场发的说明（纯文本）。"""
+    return f"{REQUEST_NAME}「{_one_line(content)}」这次没能完成，模型那边出了问题。需要的话可以直接问我。"
 
 
 @dataclass(frozen=True, slots=True)

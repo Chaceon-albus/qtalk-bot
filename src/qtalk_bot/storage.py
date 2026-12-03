@@ -430,8 +430,131 @@ _V1 = _ACCESS + _CHAT + _ATTACHMENTS + _MEMORY + _REMINDERS + _SENDS
 """初始的表结构：接入与授权、流水与用量、附件、记忆、提醒、发送记录。"""
 
 
-MIGRATIONS: tuple[Migration, ...] = (_V1,)
-"""本程序的迁移列表。第 1 项是全部表的初始结构；之后的改动在末尾追加，已发布的不能修改或删除。"""
+_USAGE_V2 = """
+CREATE TABLE usage_v2 (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id),
+    message_id INTEGER REFERENCES messages (id) ON DELETE SET NULL,
+    model TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    provider_model TEXT NOT NULL,
+    input_tokens INTEGER CHECK (input_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens >= 0),
+    created_at INTEGER NOT NULL,
+    purpose TEXT NOT NULL DEFAULT 'chat'
+        CHECK (purpose IN ('chat', 'decision', 'describe', 'memory', 'image', 'request')),
+    searches INTEGER CHECK (searches >= 0),
+    cached_input_tokens INTEGER CHECK (cached_input_tokens >= 0)
+) STRICT
+"""
+
+_USAGE_COLUMNS = (
+    "id, user_id, message_id, model, provider, provider_model, input_tokens, output_tokens,"
+    " created_at, purpose, searches, cached_input_tokens"
+)
+
+_USAGE_INDEXES = (
+    "CREATE INDEX usage_by_user ON usage (user_id, created_at)",
+    "CREATE INDEX usage_images_by_time ON usage (created_at) WHERE purpose = 'image'",
+    "CREATE INDEX usage_by_message ON usage (message_id)",
+)
+
+_FAILURES_V2 = """
+CREATE TABLE reminder_failures_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    reminder_id INTEGER REFERENCES reminders (id) ON DELETE SET NULL,
+    reason TEXT NOT NULL
+        CHECK (reason IN ('late', 'send_error', 'rate_limited', 'maybe_lost', 'paused',
+            'request_failed')),
+    content TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    times INTEGER NOT NULL CHECK (times >= 1),
+    first_at INTEGER NOT NULL,
+    last_at INTEGER NOT NULL CHECK (last_at >= first_at),
+    notified_at INTEGER,
+    updated_at INTEGER NOT NULL
+) STRICT
+"""
+
+_FAILURES_COLUMNS = (
+    "id, user_id, reminder_id, reason, content, rule, times, first_at, last_at, notified_at,"
+    " updated_at"
+)
+
+# 写法（含换行与缩进）与 `_V1` 里的一字不差：库里存的是语句原文，升级上来的库与新建的库一模一样。
+_FAILURES_INDEXES = (
+    (
+        "CREATE UNIQUE INDEX reminder_failures_open ON reminder_failures (reminder_id, reason)"
+        "\n    WHERE notified_at IS NULL"
+    ),
+    "CREATE INDEX reminder_failures_by_user ON reminder_failures (user_id, notified_at)",
+    "CREATE INDEX reminder_failures_by_reminder ON reminder_failures (reminder_id)",
+    (
+        "CREATE INDEX reminder_failures_notified ON reminder_failures (notified_at)"
+        "\n    WHERE notified_at IS NOT NULL"
+    ),
+)
+
+
+def _rebuild(
+    conn: sqlite3.Connection,
+    table: str,
+    create: str,
+    columns: str,
+    indexes: Sequence[str],
+) -> None:
+    """按 SQLite 官方「重建表」的做法改 `table` 的约束：建新表 `<table>_v2`、照原样复制全部行（编号不变）、删旧表、
+    把新表改名、重建索引。外键检查由 `_migrate()` 在事务外关掉，删旧表不会连带删除或违反引用；迁移提交前它再整体
+    检查一遍外键。`AUTOINCREMENT` 的表另把 `sqlite_sequence` 里旧表的计数接到新表上，删掉的编号不会再被用上。
+    参数都是本模块里的常量。"""
+    staging = f"{table}_v2"
+    row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)).fetchone()
+    conn.execute(create)
+    conn.execute(f"INSERT INTO {staging} ({columns}) SELECT {columns} FROM {table}")  # noqa: S608  只拼本模块的表名与列名常量
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {staging} RENAME TO {table}")
+    for index in indexes:
+        conn.execute(index)
+    if row is not None:
+        conn.execute("DELETE FROM sqlite_sequence WHERE name = ?", (table,))
+        conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", (table, row["seq"]))
+
+
+def _v2(conn: sqlite3.Connection) -> None:
+    """定时任务（到点执行一个请求）的第一段：
+
+    - `usage.purpose` 加 `request`（到点执行定时任务时对话模型的调用）；
+    - `reminder_failures.reason` 加 `paused`（管理员 `/pause` 期间到期的定时任务不执行）与 `request_failed`（模型那边
+      没做成、说明也没确认送达）；
+    - `reminder_sends.action`：这条发出记录是合并的普通提醒（`message`），还是一个定时任务（`request`，一条定时任务
+      单独占一行）；`reminder_sends.delivery_at`：开始把消息交给平台的时刻，定时任务还在跑模型、没开始发时为空
+      （关停与重启时据此区分「没开始发」与「可能没送到」）；旧行按 `started_at` 补上。`reminder_sends.outcome`：定时任务
+      开始发送时记下发的是回答（`answer`）还是模型没做成时的说明（`failed`），关停与重启时说明没确认送达的记「没能
+      完成」；普通提醒为空。
+    - `reminder_send_items.result`：定时任务实际发出的内容（普通提醒为空），随发出记录一起清理。
+
+    CHECK 约束改不了，`usage` 与 `reminder_failures` 按官方的做法重建（`_rebuild()`），列、外键、索引（含部分索引）
+    与数据照旧；加列用 `ALTER TABLE ADD COLUMN`。"""
+    _rebuild(conn, "usage", _USAGE_V2, _USAGE_COLUMNS, _USAGE_INDEXES)
+    _rebuild(conn, "reminder_failures", _FAILURES_V2, _FAILURES_COLUMNS, _FAILURES_INDEXES)
+    conn.execute(
+        "ALTER TABLE reminder_sends ADD COLUMN action TEXT NOT NULL DEFAULT 'message'"
+        " CHECK (action IN ('message', 'request'))"
+    )
+    conn.execute("ALTER TABLE reminder_sends ADD COLUMN delivery_at INTEGER")
+    conn.execute("UPDATE reminder_sends SET delivery_at = started_at")
+    conn.execute(
+        "ALTER TABLE reminder_sends ADD COLUMN outcome TEXT"
+        " CHECK (outcome IS NULL OR outcome IN ('answer', 'failed'))"
+    )
+    conn.execute("ALTER TABLE reminder_send_items ADD COLUMN result TEXT")
+
+
+MIGRATIONS: tuple[Migration, ...] = (_V1, _v2)
+"""本程序的迁移列表。第 1 项是全部表的初始结构；之后的改动在末尾追加，已发布的不能修改或删除。
+
+第 2 项（`_v2()`）：定时任务的用量用途与失败原因、发出记录的种类、开始发送的时刻与结果。"""
 
 
 class StorageError(Exception):

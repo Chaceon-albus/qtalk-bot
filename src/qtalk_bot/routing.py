@@ -345,10 +345,12 @@ class Router:
         candidates: Sequence[str] | None = None,
         topics: TopicQuery | None = None,
         profile: str = "",
+        model_only: bool = False,
     ) -> Selection:
         """为一条消息准备选模型（与选话题、档案题）；`label` 是记日志用的用户称呼，`candidates` 是能处理这一轮
         附件的模型（不给时是全部），`topics` 是这一轮的话题题（没有启用话题线时不给），`profile` 是这个用户现有
-        的档案（没有时为空串，只在问档案题时用到）。用 `await selection.run()` 执行。"""
+        的档案（没有时为空串，只在问档案题时用到）。`model_only` 为真（到点执行定时任务）时只问选模型那一道题，
+        话题题与档案题都不问。用 `await selection.run()` 执行。"""
         allowed = [name for name in self._order if candidates is None or name in candidates]
         if not allowed:
             raise ValueError("候选模型不能为空")
@@ -367,7 +369,8 @@ class Router:
                 )
             topic: _TopicPlan | None = None
             if (
-                self._topics is not None
+                not model_only
+                and self._topics is not None
                 and topics is not None
                 and topics.pinned is None
                 and topics.candidates
@@ -384,7 +387,7 @@ class Router:
                     self._topics.second_threshold,
                 )
             asked: _ProfilePlan | None = None
-            if self._profile_threshold is not None and self._topics is not None:
+            if not model_only and self._profile_threshold is not None and self._topics is not None:
                 asked = _ProfilePlan(
                     YesNoQuestion(name=PROFILE_QUESTION, instructions=PROFILE_INSTRUCTIONS),
                     self._profile_threshold,

@@ -2135,13 +2135,14 @@ def test_reminders_default_when_omitted(tmp_path: Path) -> None:
         daily_limit=50,
         grace_minutes=30,
         retention_days=3,
+        request_daily_limit=10,
     )
 
 
 def test_reminders_values_are_read(tmp_path: Path) -> None:
     text = (
         "[reminders]\nenabled = false\nmax_active = 5\nhourly_limit = 3\ndaily_limit = 10\n"
-        "grace_minutes = 0\nretention_days = 7\n"
+        "grace_minutes = 0\nretention_days = 7\nrequest_daily_limit = 0\n"
     )
     settings = load_settings(write_config(tmp_path, text))
     assert settings.reminders == ReminderSettings(
@@ -2151,6 +2152,7 @@ def test_reminders_values_are_read(tmp_path: Path) -> None:
         daily_limit=10,
         grace_minutes=0,
         retention_days=7,
+        request_daily_limit=0,
     )
 
 
@@ -2167,6 +2169,11 @@ def test_reminders_values_are_read(tmp_path: Path) -> None:
         ),
         ("[reminders]\ngrace_minutes = -1\n", "reminders.grace_minutes：不能小于 0"),
         ("[reminders]\nretention_days = 0\n", "reminders.retention_days：应为正整数"),
+        ("[reminders]\nrequest_daily_limit = -1\n", "reminders.request_daily_limit：不能小于 0"),
+        (
+            "[reminders]\nrequest_daily_limit = 1001\n",
+            "reminders.request_daily_limit：不能大于 1000",
+        ),
         ("[reminders]\nlimit = 1\n", "reminders.limit：未知的键"),
         ("reminders = true\n", "reminders：应为表，实际是布尔值"),
     ],

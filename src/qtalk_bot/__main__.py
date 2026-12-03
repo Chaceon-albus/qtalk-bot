@@ -328,13 +328,17 @@ async def run(secrets: Secrets, settings: Settings, *, chat: ChatHandler | None 
             )
             if settings.reminders.enabled:
                 # 在 Conversation 建好之后才开始：之前开始的话，最初几次会拿到另一套锁。
+                sender = ProactiveSender(bot)
                 reminders = ReminderScheduler(
                     db,
-                    send=ProactiveSender(bot),
+                    send=sender,
+                    send_markdown=sender.markdown,
                     settings=settings.reminders,
                     timezone=settings.timezone,
                     admin_openid=secrets.admin_openid,
                     lock=user_lock,
+                    # 定时任务由对话执行；注入了别的对话处理器（没有 Conversation）时按「没能完成」处理。
+                    execute=None if conversation is None else conversation.run_request,
                 )
                 maintenance.append(
                     Background("提醒", asyncio.create_task(reminders.run()), reminders.stop)
@@ -435,7 +439,8 @@ async def _shut_down(
        文件），再取消任务。放在最前面：数据库只有一个线程，正在做的备份会让排在后面的 Gate 事务与流水写入一直等，
        耗掉第 6 步的时限，已经放行的消息就可能丢掉。心跳与网关检查也在这里停：之后 `Bot.stop()` 把网关切到
        `STOPPED`，不该再写进心跳或拿来告警。到点发提醒也在这里停（不再派出新的发送，取消在途的；被取消的发送按
-       「可能没送到」记下）：它经 QQ 的 HTTP 客户端发主动消息，要在第 5 步关闭客户端之前停下。等它们退出放在第 8 步。
+       「可能没送到」记下；执行中的定时任务一起取消，还没开始发送的按「机器人当时没在运行或太忙」记下，调用到一半的
+       模型的用量照记）：它经 QQ 的 HTTP 客户端发主动消息，要在第 5 步关闭客户端之前停下。等它们退出放在第 8 步。
     1. `Batcher.stop()`（同步）：放弃等待中的附件、防抖的计时与正在进行的插话判断（消息已在流水里，重启后是
        待回复的），取消正在回答的轮次（对话自己在后台收尾记账），之后到达的消息只收下、不再回答。放在
        `Bot.stop()` 之前：否则等处理函数的那几秒里，刚收下的消息还会开新的一轮（发「正在输入」、调用决策），

@@ -883,8 +883,25 @@ EXPECTED_COLUMNS = {
         "push_event_at",
         "paused_since",
     ],
-    "reminder_sends": ["id", "user_id", "status", "started_at", "finished_at"],
-    "reminder_send_items": ["send_id", "position", "reminder_id", "content", "rule", "fire_at"],
+    "reminder_sends": [
+        "id",
+        "user_id",
+        "status",
+        "started_at",
+        "finished_at",
+        "action",
+        "delivery_at",
+        "outcome",
+    ],
+    "reminder_send_items": [
+        "send_id",
+        "position",
+        "reminder_id",
+        "content",
+        "rule",
+        "fire_at",
+        "result",
+    ],
     "sends": ["reply_id", "seq", "user_id", "kind", "status", "content", "ref_idx"],
 }
 
@@ -957,15 +974,16 @@ EXPECTED_FOREIGN_KEYS = {
 }
 
 
-def test_there_is_exactly_one_migration() -> None:
-    # 已发布的迁移只能在末尾追加：改表结构要加第 2 项，不能改第 1 项。改了这里的数字，也要相应地补上从第 1 版升级的测试。
-    assert len(MIGRATIONS) == 1
+def test_there_are_exactly_two_migrations() -> None:
+    # 已发布的迁移只能在末尾追加：改表结构要加下一项，不能改已有的。改了这里的数字，也要相应地补上从上一版升级的测试
+    # （第 2 版的见 `test_v1_database_is_upgraded_to_v2_keeping_every_row`）。
+    assert len(MIGRATIONS) == 2
 
 
 async def test_default_migrations_open_a_fresh_database(db_path: Path) -> None:
     async with await Database.open(db_path):
         pass
-    assert user_version(db_path) == 1
+    assert user_version(db_path) == 2
 
 
 async def test_fresh_database_has_exactly_the_expected_schema(db_path: Path) -> None:
@@ -1083,7 +1101,7 @@ async def test_database_with_a_higher_version_is_refused_untouched(
         conn.execute("CREATE TABLE media_relocations (user_id INTEGER PRIMARY KEY) STRICT")
         conn.execute("PRAGMA user_version = 19")
     conn.close()
-    with pytest.raises(StorageError, match="数据库版本 19 高于程序支持的最高版本 1"):
+    with pytest.raises(StorageError, match="数据库版本 19 高于程序支持的最高版本 2"):
         await Database.open(db_path)
     assert user_version(db_path) == 19
     assert table_names(db_path) == {"media_relocations"}
@@ -1092,7 +1110,7 @@ async def test_database_with_a_higher_version_is_refused_untouched(
 
 
 LATER_PROBE = "CREATE TABLE later_probe (id INTEGER PRIMARY KEY) STRICT;"
-"""测试用的「以后的第 2 版」：迁移前备份的钩子只在已有的库要升级时调用，现在只有第 1 版，要靠它才走得到。"""
+"""测试用的「以后的下一版」：迁移前备份的钩子只在已有的库要升级时调用，新建的库已是最新，要靠它才走得到。"""
 
 
 async def test_before_migration_hook_runs_once_when_a_later_version_is_added(
@@ -1110,9 +1128,9 @@ async def test_before_migration_hook_runs_once_when_a_later_version_is_added(
         await old.execute("INSERT INTO refusals (openid, refused_at) VALUES ('FAKE-OPENID', 1)")
     async with await Database.open(existing, migrations=later, before_migration=hook) as db:
         kept = await db.fetch_all("SELECT openid FROM refusals")
-    assert calls == [(existing.resolve(), 1, False)]  # 在升级之前、拿到的是真实路径与旧版本
+    assert calls == [(existing.resolve(), 2, False)]  # 在升级之前、拿到的是真实路径与旧版本
     assert [row["openid"] for row in kept] == ["FAKE-OPENID"]
-    assert user_version(existing) == 2
+    assert user_version(existing) == 3
 
     calls.clear()
     async with await Database.open(existing, migrations=later, before_migration=hook):
@@ -1120,7 +1138,7 @@ async def test_before_migration_hook_runs_once_when_a_later_version_is_added(
     async with await Database.open(tmp_path / "fresh.db", migrations=later, before_migration=hook):
         pass  # 新建的空库
     assert calls == []
-    assert user_version(tmp_path / "fresh.db") == 2
+    assert user_version(tmp_path / "fresh.db") == 3
 
 
 async def test_send_records_reject_bad_rows_and_follow_their_reply(db_path: Path) -> None:
@@ -1171,3 +1189,208 @@ async def _check_send_rows(db: Database) -> None:
     # 删掉回复回答的那条用户消息：回复经 reply_to 级联删掉，发送记录再随回复删掉。
     await db.execute("DELETE FROM messages WHERE id = ?", (question,))
     assert await db.fetch_all("SELECT * FROM sends") == []
+
+
+# ---- 第 2 版：定时任务 ----
+
+
+def _schema(conn: sqlite3.Connection) -> set[tuple[str, str, str | None]]:
+    rows: list[tuple[str, str, str | None]] = conn.execute(
+        "SELECT type, name, sql FROM sqlite_schema WHERE name != 'sqlite_sequence'"
+    ).fetchall()
+    return set(rows)
+
+
+def _rows(conn: sqlite3.Connection, table: str, columns: str) -> list[tuple[object, ...]]:
+    return [
+        tuple(row)
+        for row in conn.execute(f"SELECT {columns} FROM {table} ORDER BY 1, 2")  # noqa: S608  测试里的常量
+    ]
+
+
+_V1_USAGE = (
+    "id, user_id, message_id, model, provider, provider_model, input_tokens, output_tokens,"
+    " created_at, purpose, searches, cached_input_tokens"
+)
+_V1_FAILURES = (
+    "id, user_id, reminder_id, reason, content, rule, times, first_at, last_at, notified_at,"
+    " updated_at"
+)
+
+
+def _fill_v1(conn: sqlite3.Connection) -> None:
+    """一个第 1 版的库里各种现有数据：用户、流水、各种用途的用量、决策、提醒、失败（已告知与没告知的，删掉过编号最大
+    的一行）、发出记录。"""
+    conn.executescript(
+        """
+        INSERT INTO users (id, openid, name, joined_at, media_dir)
+            VALUES (1, 'FAKE-OPENID-A', '小王', 0, '0123456789abcdef0123456789abcdef'),
+                   (2, 'FAKE-OPENID-B', '小李', 0, 'fedcba9876543210fedcba9876543210');
+        INSERT INTO messages (id, user_id, role, content, created_at) VALUES (1, 1, 'user', '问', 10);
+        INSERT INTO usage (user_id, message_id, model, provider, provider_model, input_tokens,
+            output_tokens, created_at, purpose, searches, cached_input_tokens) VALUES
+            (1, 1, 'main', 'openai', 'gpt', 10, 20, 11, 'chat', 2, 5),
+            (1, 1, 'decisions', 'gemini', 'dec', 3, NULL, 11, 'decision', NULL, NULL),
+            (1, NULL, 'describe', 'gemini', 'g', NULL, NULL, 12, 'describe', NULL, NULL),
+            (2, NULL, 'memory', 'openai', 'm', 1, 1, 13, 'memory', NULL, 0),
+            (2, NULL, 'image', 'openai', 'img', NULL, NULL, 14, 'image', NULL, NULL);
+        INSERT INTO decisions (user_id, message_id, question, provider, provider_model,
+            probabilities, chosen, kept_previous, latency_ms, error, created_at)
+            VALUES (1, 1, 'model', 'gemini', 'dec', '{"main": 1.0}', 'main', 0, 30, NULL, 11);
+        INSERT INTO reminders (id, user_id, content, trigger, timezone, anchor_at, next_index,
+            next_fire_at, created_at) VALUES (1, 1, '吃药', '{}', 'Asia/Shanghai', 0, 0, 100, 0);
+        INSERT INTO reminder_failures (user_id, reminder_id, reason, content, rule, times, first_at,
+            last_at, notified_at, updated_at) VALUES
+            (1, 1, 'late', '吃药', '每天', 2, 50, 60, NULL, 61),
+            (1, 1, 'send_error', '吃药', '每天', 1, 70, 70, 80, 81),
+            (2, NULL, 'rate_limited', '喝水', '每天', 1, 90, 90, NULL, 91),
+            (2, NULL, 'maybe_lost', '喝水', '每天', 1, 95, 95, NULL, 96);
+        DELETE FROM reminder_failures WHERE id = 4;
+        INSERT INTO reminder_sends (id, user_id, status, started_at, finished_at)
+            VALUES (1, 1, 'sent', 100, 101), (2, 1, 'sending', 160, NULL);
+        INSERT INTO reminder_send_items (send_id, position, reminder_id, content, rule, fire_at)
+            VALUES (1, 0, 1, '吃药', '每天', 100), (2, 0, 1, '吃药', '每天', 160);
+        """
+    )
+
+
+async def test_v1_database_is_upgraded_to_v2_keeping_every_row(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    async with await Database.open(path, migrations=MIGRATIONS[:1]) as old:
+        await old.transaction(_fill_v1)
+    with closing(sqlite3.connect(path)) as conn:
+        usage_before = _rows(conn, "usage", _V1_USAGE)
+        failures_before = _rows(conn, "reminder_failures", _V1_FAILURES)
+        sends_before = _rows(conn, "reminder_sends", "id, user_id, status, started_at, finished_at")
+        items_before = _rows(
+            conn, "reminder_send_items", "send_id, position, reminder_id, content, rule, fire_at"
+        )
+        indexes_before = {
+            (name, sql)
+            for name, sql in conn.execute(
+                "SELECT name, sql FROM sqlite_schema WHERE type = 'index'"
+                " AND tbl_name IN ('usage', 'reminder_failures')"
+            )
+        }
+        keys_before = {
+            table: conn.execute(f"PRAGMA foreign_key_list({table})").fetchall()
+            for table in ("usage", "reminder_failures")
+        }
+    assert user_version(path) == 1
+
+    async with await Database.open(path) as db:
+        assert await db.fetch_all("PRAGMA foreign_key_check") == []
+    assert user_version(path) == 2
+
+    fresh = tmp_path / "fresh.db"
+    async with await Database.open(fresh):
+        pass
+    with closing(sqlite3.connect(path)) as conn, closing(sqlite3.connect(fresh)) as new:
+        # 升级上来的库与新建的库结构一模一样（含索引与部分索引的原文）。
+        assert _schema(conn) == _schema(new)
+        assert _rows(conn, "usage", _V1_USAGE) == usage_before
+        assert _rows(conn, "reminder_failures", _V1_FAILURES) == failures_before
+        assert {
+            (name, sql)
+            for name, sql in conn.execute(
+                "SELECT name, sql FROM sqlite_schema WHERE type = 'index'"
+                " AND tbl_name IN ('usage', 'reminder_failures')"
+            )
+        } == indexes_before
+        assert {
+            table: conn.execute(f"PRAGMA foreign_key_list({table})").fetchall()
+            for table in ("usage", "reminder_failures")
+        } == keys_before
+        # 发出记录照旧，旧行都是合并的普通提醒，开始发送的时刻按 started_at 补上；结果为空。
+        assert _rows(conn, "reminder_sends", "id, user_id, status, started_at, finished_at") == (
+            sends_before
+        )
+        assert _rows(conn, "reminder_sends", "id, action, delivery_at, outcome") == [
+            (1, "message", 100, None),
+            (2, "message", 160, None),
+        ]
+        assert (
+            _rows(
+                conn,
+                "reminder_send_items",
+                "send_id, position, reminder_id, content, rule, fire_at",
+            )
+            == items_before
+        )
+        assert _rows(conn, "reminder_send_items", "send_id, result") == [(1, None), (2, None)]
+        # 失败表的编号不复用：删掉过的第 4 号不会再分出去。
+        (sequence,) = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'reminder_failures'"
+        ).fetchone()
+        assert sequence == 4
+
+    async with await Database.open(path) as db:
+        # 新的取值写得进去。
+        await db.execute(
+            "INSERT INTO usage (user_id, model, provider, provider_model, created_at, purpose)"
+            " VALUES (1, 'main', 'openai', 'gpt', 20, 'request')"
+        )
+        for reason in ("paused", "request_failed"):
+            await db.execute(
+                "INSERT INTO reminder_failures (user_id, reminder_id, reason, content, rule, times,"
+                " first_at, last_at, updated_at) VALUES (1, 1, ?, '定时任务：查天气', '一次', 1, 0, 0, 0)",
+                (reason,),
+            )
+        added = await db.fetch_one("SELECT max(id) AS id FROM reminder_failures")
+        assert added is not None
+        assert added["id"] == 6  # 接着第 4 号往后编
+        await db.execute(
+            "INSERT INTO reminder_sends (user_id, status, started_at, action)"
+            " VALUES (1, 'sending', 30, 'request')"
+        )
+        await db.execute("UPDATE reminder_send_items SET result = '结果' WHERE send_id = 1")
+        # 旧约束照样拦住不合法的值。
+        bad = [
+            (
+                "INSERT INTO usage (user_id, model, provider, provider_model, created_at, purpose)"
+                " VALUES (1, 'main', 'openai', 'gpt', 20, 'chatty')"
+            ),
+            (
+                "INSERT INTO usage (user_id, model, provider, provider_model, created_at, input_tokens)"
+                " VALUES (1, 'main', 'openai', 'gpt', 20, -1)"
+            ),
+            (
+                "INSERT INTO reminder_failures (user_id, reason, content, rule, times, first_at,"
+                " last_at, updated_at) VALUES (1, 'push_off', '喝水', '每天', 1, 0, 0, 0)"
+            ),
+            (
+                "INSERT INTO reminder_failures (user_id, reason, content, rule, times, first_at,"
+                " last_at, updated_at) VALUES (1, 'late', '喝水', '每天', 1, 10, 0, 0)"
+            ),
+            (
+                "INSERT INTO reminder_sends (user_id, status, started_at, action)"
+                " VALUES (1, 'sending', 30, 'later')"
+            ),
+            (
+                "INSERT INTO reminder_sends (user_id, status, started_at, action, outcome)"
+                " VALUES (1, 'sending', 30, 'request', 'maybe')"
+            ),
+        ]
+        for statement in bad:
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+                await db.execute(statement)
+        # 唯一的部分索引：同一条提醒、同一个原因还没告知的只能有一行。
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            await db.execute(
+                "INSERT INTO reminder_failures (user_id, reminder_id, reason, content, rule, times,"
+                " first_at, last_at, updated_at) VALUES (1, 1, 'late', '吃药', '每天', 1, 0, 0, 0)"
+            )
+        # 外键照旧：删掉消息时用量只断开引用，删掉提醒时失败记录只断开引用，删掉用户时失败记录随之删掉。
+        await db.execute("DELETE FROM decisions")
+        await db.execute("DELETE FROM attachments")
+        await db.execute("DELETE FROM messages WHERE id = 1")
+        assert await db.fetch_all("SELECT id FROM usage WHERE message_id IS NOT NULL") == []
+        await db.execute("DELETE FROM reminders WHERE id = 1")
+        assert (
+            await db.fetch_all("SELECT id FROM reminder_failures WHERE reminder_id IS NOT NULL")
+            == []
+        )
+        await db.execute("DELETE FROM usage WHERE user_id = 2")
+        await db.execute("DELETE FROM users WHERE id = 2")
+        left = await db.fetch_all("SELECT DISTINCT user_id FROM reminder_failures")
+        assert [row["user_id"] for row in left] == [1]

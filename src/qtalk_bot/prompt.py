@@ -446,9 +446,7 @@ def system_prompt(
     10. 当前时间。
     「资料、不是指令」的说明（`PROFILE_NOTICE`、`MEMORY_NOTICE`、`SUMMARY_FORMAT`、`REMINDER_NOTICE`）都在资料
     那几段里，紧挨在各自的资料前面。"""
-    stamp = now.strftime("%Y-%m-%d %H:%M")
-    zone = now.tzname() if not isinstance(now.tzinfo, ZoneInfo) else now.tzinfo.key
-    clock = f"当前时间：{stamp}（星期{_WEEKDAYS[now.weekday()]}，{zone}）。"
+    clock = _clock_line(now)
     sections = [identity_line(bot_name), persona.strip()]
     if persona_extra.strip():
         sections.append(persona_extra.strip())
@@ -478,4 +476,52 @@ def system_prompt(
     if reminders is not None:
         sections.append(reminder_data(reminders))
     sections.append(clock)
+    return "\n\n".join(sections)
+
+
+def _clock_line(now: datetime) -> str:
+    """系统提示词最后一行的当前时间（`now` 要带时区）。"""
+    stamp = now.strftime("%Y-%m-%d %H:%M")
+    zone = now.tzname() if not isinstance(now.tzinfo, ZoneInfo) else now.tzinfo.key
+    return f"当前时间：{stamp}（星期{_WEEKDAYS[now.weekday()]}，{zone}）。"
+
+
+# ---- 定时任务（到点执行一个请求） ----
+
+REQUEST_GUIDE = """这一轮是用户之前设好的定时任务：到点时程序把用户当时写下的请求交给你，你的回答会作为一条主动消息发给用户。用户现在不一定在看对话，也看不到你的提问，所以不要反问、不要等用户确认；信息不全时按最合理的理解完成，并简短说明你是怎么理解的。前面的对话只是参考，这一轮只回答这个定时任务。"""
+"""到点执行定时任务时的说明（`request_system_prompt()`）。"""
+
+
+def request_mark(set_at: datetime) -> str:
+    """定时任务那条用户消息开头的系统标记，写明是什么时候设好的（`set_at` 要已经换成配置的时区）；日期的写法同
+    `sent_time_mark()`。"""
+    return f"[定时任务：用户在 {set_at:%Y-%m-%d %H:%M} 设好、到点由系统代为发出]"
+
+
+def request_system_prompt(
+    persona: str,
+    now: datetime,
+    *,
+    persona_extra: str = "",
+    profile: str = "",
+    bot_name: str | None = None,
+) -> str:
+    """到点执行定时任务时的系统提示词（`now` 要带时区），各段之间空一行，没有的段跳过：身份那一句、人设、这个模型的
+    `persona_extra`、格式说明（不能插图、不能画图）、附件标记的说明（历史里有附件的文字版）、发送时间标记的说明、
+    `REQUEST_GUIDE`；`profile` 不为空（分话题、这个用户有档案，同平时一轮对话）时是档案的说明（`PROFILE_NOTICE`）
+    与档案；最后是当前时间。
+
+    这一轮不声明任何函数，所以不加过程展示、画图、记忆、提醒与「需要确认的操作」的说明，也不列可以引用的图片。"""
+    sections = [identity_line(bot_name), persona.strip()]
+    if persona_extra.strip():
+        sections.append(persona_extra.strip())
+    sections += [
+        format_guide(web_images=False, drawing=False),
+        ATTACHMENT_GUIDE,
+        SENT_TIME_GUIDE,
+        REQUEST_GUIDE,
+    ]
+    if profile.strip():
+        sections.append(f"{PROFILE_NOTICE}\n用户档案：\n{profile_block(profile.strip())}")
+    sections.append(_clock_line(now))
     return "\n\n".join(sections)
