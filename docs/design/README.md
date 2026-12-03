@@ -19,7 +19,7 @@
 3. 语音输入：模型支持音频就原样给，不支持就先转成文字。
 4. 多个输入对应一次提问：一条消息里同时有图片和文字；先发图片或文件，再用文字或语音提问。
 5. 话题回溯：聊过 A，又聊了 B、C，再回到 A 时能带上 A 的上下文，同时知道 B、C 的存在。
-6. 提醒事项：「提醒我 / 告诉我 / 帮我……」，到点由机器人主动发出。
+6. 提醒事项：「提醒我 / 告诉我 / 帮我……」，到点由机器人主动发出；到时才知道的内容（如当天的天气）做成定时任务，到点让模型执行一次再把结果发出。
 7. 联网搜索：直接用服务商内置的搜索工具，本项目不自己实现搜索。
 8. 展示处理过程：模型思考、搜索时让用户看到进展，类似 ChatGPT 的思考摘要。
 
@@ -67,7 +67,6 @@
 | 群聊 | 明确不做 |
 | 自己实现搜索 | 明确不做，只用服务商内置的工具 |
 | 主动关怀 | 暂时不做 |
-| 到点执行一个请求 | 已定要做，但以后再做；提醒表先留好字段，见[「提醒事项」](reminders.md) |
 | 给管理员的每日摘要 | 暂时不做，优先级低 |
 | 语音形式的回复 | 暂时不做，但要留好口子，见[「留给以后的口子」](memory.md#留给以后的口子)；图片形式的回复已经做了，见[里程碑 10](image-generation.md) |
 
@@ -93,6 +92,7 @@
 | 10 | 生成图片：自己的画图函数与可配置的图片模型 | 已完成 |
 | 11 | 发送记录；迁移合并回 V1 | 已完成 |
 | 12 | 接入 Claude：对话、附件、内置搜索与引用、函数调用 | 已完成（直接调接口与走对话流程实测过，没有在真实 QQ 上实测，见[「Claude 接口的实测」](live-tests.md#claude-接口的实测2026-11-24)） |
+| 13 | 定时任务（到点执行一个请求） | 已完成（没有在真实 QQ 上实测） |
 
 ## 文件索引
 
@@ -107,13 +107,13 @@
 | [search-and-process.md](search-and-process.md) | 处理过程的展示（7b）：过程消息的来源、格式与起止；内置搜索与来源（7a）；「正在输入」；被动回复次数的预算 | 改搜索、来源、过程消息、「正在输入」或被动回复的预算时 |
 | [presentation.md](presentation.md) | 展示与交互：QQ 能渲染、能交互的范围，格式说明的原则，要做的按钮与指令面板，网上的图片随回答发出，以及这些的实施方式 | 改系统提示词的格式说明、加按钮或面板、做回答里的图片时 |
 | [image-generation.md](image-generation.md) | 生成图片（里程碑 10）：做法、配置、函数调用、出图模块、一次画图调用、生成的图在之后的轮次、试调用 | 改画图函数、图片模型或出图限额时 |
-| [reminders.md](reminders.md) | 提醒事项（里程碑 8）：触发器、频率与上限、设置 / 修改 / 取消与确认卡片、列表、到点发送、失败通知、提醒资料、时区、存储与配置、待定 | 改提醒时 |
+| [reminders.md](reminders.md) | 提醒事项（里程碑 8、13）：触发器、频率与上限、设置 / 修改 / 取消与确认卡片、列表、到点发送、定时任务（设置、到点执行、发出的样子、记账与收尾、已接受的边界、模型一侧的实测）、失败通知、提醒资料、时区、存储与配置、待定 | 改提醒或定时任务时 |
 | [deployment.md](deployment.md) | 部署（里程碑 9）：数据保护、镜像与 compose、健康检查、备份、告警、关停，给管理员的提醒模块 `alerts.py` | 改部署、备份、告警，或加新的管理员提醒时 |
 | [external-facts.md](external-facts.md) | 查证过的外部事实：Decisions API、模型、内置搜索、思考摘要与过程标记、Claude、QQ 平台 | 写调用服务商或 QQ 的代码之前，核对接口与平台的真实行为 |
 | [live-tests.md](live-tests.md) | QQ 端到端实测的各次记录、搜索与过程展示的模型实测、Claude 接口的实测、还需要实测的事 | 做实测前后，或想知道某个行为在真实平台上验证过没有时 |
 | [open-questions.md](open-questions.md) | 其它待定的事（配额、数据去留、pyqbot 可以改进的地方等）与已知的薄弱处 | 动手做一块新功能之前，看有没有相关的待定项 |
 
-各里程碑在哪个文件：1 → `storage-and-config.md`；2 → `access.md`；3、5b、5c → `conversation.md`；4 → `model-routing.md`；5a → `attachments.md`；6a、6b → `memory.md`；7a、7b → `search-and-process.md`；8 → `reminders.md`；9 → `deployment.md`；10 → `image-generation.md`；11 → `conversation.md` 的「发送记录」与 `storage-and-config.md` 的「存储」；12 → `conversation.md` 的「各家的对话接口」，外部事实在 `external-facts.md` 的「Claude」，实测在 `live-tests.md`。
+各里程碑在哪个文件：1 → `storage-and-config.md`；2 → `access.md`；3、5b、5c → `conversation.md`；4 → `model-routing.md`；5a → `attachments.md`；6a、6b → `memory.md`；7a、7b → `search-and-process.md`；8 → `reminders.md`；9 → `deployment.md`；10 → `image-generation.md`；11 → `conversation.md` 的「发送记录」与 `storage-and-config.md` 的「存储」；12 → `conversation.md` 的「各家的对话接口」，外部事实在 `external-facts.md` 的「Claude」，实测在 `live-tests.md`；13 → [`reminders.md` 的「定时任务」](reminders.md#定时任务)。
 
 ## 使用约定
 
