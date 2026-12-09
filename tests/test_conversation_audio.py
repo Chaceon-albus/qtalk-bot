@@ -1,5 +1,7 @@
 """以文件发来的音频（MP3、M4A 等）走完整的一轮：下载、保存、候选、请求、记账、历史与说明。替身同 test_conversation。"""
 
+import io
+import wave
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -30,7 +32,7 @@ from tests.test_conversation import (
 from qtalk_bot import access, texts
 from qtalk_bot.access import UserStatus
 from qtalk_bot.llm import AudioPart, ChatRequest, Message, Modality, Role
-from qtalk_bot.media import MP3, AttachmentKind, IncomingAttachment, MediaStore
+from qtalk_bot.media import MP3, WAV, AttachmentKind, IncomingAttachment, MediaStore
 from qtalk_bot.storage import DATABASE_FILENAME, Database
 
 AUDIO = Path(__file__).parent / "data" / "audio"
@@ -188,6 +190,40 @@ async def test_audio_over_the_length_limit_is_not_kept_and_is_told(
     rows = await attachment_rows(db)
     assert [row[1:5] for row in rows] == [("file", "too_long", MP3, None)]
     assert not any(MediaStore.under(tmp_path).user_dir(alice.media_dir).iterdir())
+
+
+def silent_wav(data_bytes: int) -> bytes:
+    """44.1 kHz、16 位立体声的静音 WAV，数据块 `data_bytes` 字节。"""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as writer:
+        writer.setnchannels(2)
+        writer.setsampwidth(2)
+        writer.setframerate(44_100)
+        writer.writeframes(bytes(data_bytes))
+    return buffer.getvalue()
+
+
+async def test_audio_too_large_for_the_model_that_hears_is_told_as_too_large_when_another_is_chosen(
+    db: Database, tmp_path: Path
+) -> None:
+    alice = await invited(db, ALICE, "小王")
+    # 16 MiB、约 95 秒的 WAV：没超过下载上限，存下了，但 base64 后放不进能听的 Gemini 的内联预算。
+    big = silent_wav(16 * 1024 * 1024)
+    downloader = FakeDownloader({MP3_URL: big})
+    deaf = ScriptedModel("deaf", answer("听不了，但可以聊聊"))
+    hearing = GeminiScriptedModel("hearing", answer("不该出现"))
+    decider = FakeDecider(chances(deaf=0.9, hearing=0.1))
+    chat = media_chat(db, tmp_path, downloader, (deaf, BLIND), (hearing, HEARS), decider=decider)
+
+    channel = await send(chat, alice, "这段说了什么", audio_attachment(name="录音.wav"))
+
+    rows = await attachment_rows(db)
+    assert [row[1:4] for row in rows] == [("file", "stored", WAV)]
+    assert hearing.requests == []
+    (request,) = deaf.requests
+    assert not has_audio(request)
+    assert ("send", texts.attachment_too_large_for_model(14)) in channel.log
+    assert ("send", texts.AUDIO_UNSUPPORTED) not in channel.log
 
 
 async def test_audio_file_is_never_queued_for_a_summary(db: Database, tmp_path: Path) -> None:

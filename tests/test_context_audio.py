@@ -217,6 +217,21 @@ def test_a_stored_audio_file_not_given_says_why() -> None:
     assert notices_for(stored, [HEARS]) == (texts.ATTACHMENTS_OVER_BUDGET,)
 
 
+def test_an_audio_file_too_large_for_every_model_that_hears_is_too_large_even_if_not_chosen() -> (
+    None
+):
+    def chosen(item: AttachmentRecord, models: list[ModelSettings]) -> tuple[str, ...]:
+        return explain([item], models=models, viewers=[TEXT_ONLY], given=(), max_size_mb=20)
+
+    # 选中的模型听不了，能听的那个也放不下这一件（16 MiB 的 WAV）：说太大，不说不支持收听。
+    big = audio_file(mime=WAV, size=16 * MIB)
+    assert chosen(big, [TEXT_ONLY, HEARS]) == (texts.attachment_too_large_for_model(14),)
+    # 放得下、只是选中的模型听不了：照旧说不支持收听。
+    assert chosen(audio_file(), [TEXT_ONLY, HEARS]) == (texts.AUDIO_UNSUPPORTED,)
+    # 没有谁能听：照旧。
+    assert chosen(big, [TEXT_ONLY, SEES_READS]) == (texts.AUDIO_UNSUPPORTED,)
+
+
 def test_other_files_mention_audio_only_when_some_model_hears() -> None:
     # 同上，显式去掉 `record()` 补上的 PDF。
     unknown = replace(record(FILE, AttachmentStatus.UNSUPPORTED, filename="a.docx"), mime_type=None)

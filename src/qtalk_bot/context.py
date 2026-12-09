@@ -251,13 +251,11 @@ def _why_not_given(
     """一张图片或一个文件没有给原件的原因。"""
     if record.id in missing:
         return texts.ATTACHMENT_GONE
-    takers = [v for v in viewers if takes(v, record)]
-    if takers:
-        if not any(accepts(v, record) for v in takers):
-            # 单件就超过了单个附件的上限：说太大、要缩小，而不是格式不支持。
-            limit = max(_item_limit(v, record) for v in takers) * 3 // 4
-            return texts.attachment_too_large_for_model(limit // (1024 * 1024))
-        return texts.ATTACHMENTS_OVER_BUDGET
+    if any(takes(v, record) for v in viewers):
+        return _too_large(viewers, record) or texts.ATTACHMENTS_OVER_BUDGET
+    # 选中的模型不收：别的模型收这种附件、只是这一件对它们都太大时，也说太大，不说不支持。
+    if too_large := _too_large(models, record):
+        return too_large
     if record.kind is AttachmentKind.IMAGE:
         format_problem = (
             record.status is AttachmentStatus.STORED
@@ -270,6 +268,16 @@ def _why_not_given(
     if is_audio_file(record):
         return texts.AUDIO_UNSUPPORTED
     return texts.FILE_UNSUPPORTED_OR_AUDIO if listens(models) else texts.FILE_UNSUPPORTED
+
+
+def _too_large(models: Sequence[ModelSettings], record: AttachmentRecord) -> str | None:
+    """`models` 里收这种附件的都放不下这一件（单件就超过上限，按记录的大小）时的说明，上限取其中最宽的；有谁放得下、
+    或没有谁收时为 `None`。"""
+    takers = [m for m in models if takes(m, record)]
+    if not takers or any(accepts(m, record) for m in takers):
+        return None
+    limit = max(_item_limit(m, record) for m in takers) * 3 // 4
+    return texts.attachment_too_large_for_model(limit // (1024 * 1024))
 
 
 @dataclass(frozen=True, slots=True)

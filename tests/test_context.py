@@ -18,6 +18,7 @@ from qtalk_bot.context import (
     accepts,
     decision_latest,
     decision_text,
+    explain,
     fallback_allowed,
     plan_turn,
 )
@@ -607,6 +608,35 @@ def test_too_large_for_the_model_is_not_called_a_format_problem() -> None:
     plan = plan_turn([ALL], [user("", big_jpeg)], max_size_mb=20)
     assert plan.notices == (texts.attachment_too_large_for_model(14),)
     assert texts.IMAGE_FORMAT_UNSUPPORTED not in plan.notices
+
+
+def chosen_notices(
+    item: AttachmentRecord, models: list[ModelSettings], chosen: ModelSettings
+) -> tuple[str, ...]:
+    return explain([item], models=models, viewers=[chosen], given=(), max_size_mb=20)
+
+
+def test_an_image_too_large_for_every_model_that_sees_is_too_large_even_if_not_chosen() -> None:
+    # 选中的模型看不了图；能看的 Gemini 与 Claude 也都放不下这一张：说太大，上限取最宽的（Gemini 的 14 MiB）。
+    big = record(IMAGE, size=16 * 1024 * 1024)
+    assert chosen_notices(big, [TEXT_ONLY, CLAUDE, ALL], TEXT_ONLY) == (
+        texts.attachment_too_large_for_model(14),
+    )
+    # 放得下、只是选中的模型看不了：照旧。
+    assert chosen_notices(record(IMAGE), [TEXT_ONLY, ALL], TEXT_ONLY) == (texts.IMAGE_UNAVAILABLE,)
+    # 没有谁能看图：照旧。
+    assert chosen_notices(big, [TEXT_ONLY, READS], TEXT_ONLY) == (texts.IMAGE_UNAVAILABLE,)
+
+
+def test_a_pdf_too_large_for_every_model_that_reads_is_too_large_even_if_not_chosen() -> None:
+    big = record(FILE, size=16 * 1024 * 1024)  # base64 后超过 Gemini 19 MiB 的内联预算
+    assert chosen_notices(big, [TEXT_ONLY, ALL], TEXT_ONLY) == (
+        texts.attachment_too_large_for_model(14),
+    )
+    # 有模型放得下（OpenAI 的 50 MiB）：选中的模型读不了时照旧。
+    assert chosen_notices(big, [TEXT_ONLY, ALL, READS], TEXT_ONLY) == (texts.FILE_UNAVAILABLE,)
+    assert chosen_notices(record(FILE), [TEXT_ONLY, ALL], TEXT_ONLY) == (texts.FILE_UNAVAILABLE,)
+    assert chosen_notices(big, [TEXT_ONLY, SEES], TEXT_ONLY) == (texts.FILE_UNAVAILABLE,)
 
 
 async def test_notices_follow_what_the_chosen_model_actually_gets(tmp_path: Path) -> None:
