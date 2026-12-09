@@ -6,9 +6,14 @@ pyqbot 的 HTTP 客户端实现）。
 - **不信任平台声明的类型**：下载后按文件头（`detect_format()`）判断实际格式，只认 `KNOWN_TYPES` 里的几种；
   认不出的按「暂不支持」处理，不保存。实际的种类也以文件头为准（`effective_kind()`）：以文件发来的 PNG 是
   图片，标成图片的 PDF 是文件。
+- **音频文件**（以文件发来的 MP3、M4A、FLAC、Ogg Vorbis / Opus、WAV，种类是文件，靠 MIME 区分）：只在调用方说
+  有人用得上时保存；保存前用 tinytag 读出时长（`audio_duration()`），读不出的按不支持处理，超过
+  `[attachments].max_audio_seconds` 的记 `too_long`，都不保存。QQ 语音（带识别文本）不走这条路。
 - **下载**：有总时限与大小上限；平台声明的大小已经超过上限就不下载。`Downloader` 按块交出内容，这里边数边
   写进这个用户目录下的私有临时文件（0600），内存里只留识别格式要用的文件头，超过上限就停；识别通过后改名成
-  正式的文件，否则删掉。文件操作都在事件循环里同步做，不进线程，理由见 `_Spool`。整个进程共用一个下载并发上限（`DOWNLOAD_CONCURRENCY`，`Fetcher` 每个进程只建一个）。
+  正式的文件，否则删掉。文件操作都在事件循环里同步做，不进线程，理由见 `_Spool`；唯一的例外是读音频文件的
+  时长：第三方库解析构造过的文件可能要几百毫秒到数秒，同步做会卡住所有用户，所以放进线程并加时限，为什么这样
+  仍然安全见 `Fetcher._duration()`。整个进程共用一个下载并发上限（`DOWNLOAD_CONCURRENCY`，`Fetcher` 每个进程只建一个）。
   单个附件下载或落盘失败只算这一件失败。日志只记异常类型或原因的分类，不记地址。
 - **存放**：`data_dir/attachments/<用户目录名>/<随机名>.<扩展名>`，目录 0700、文件 0600。用户目录名是
   `users.media_dir`（32 位十六进制的随机名，永不复用，不带任何信息），附件表只存文件名。文件名由程序生成，不用
@@ -24,6 +29,7 @@ pyqbot 的 HTTP 客户端实现）。
 
 import asyncio
 import logging
+import math
 import os
 import re
 import secrets
@@ -37,6 +43,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
+
+from tinytag import TinyTag
 
 from .config import AttachmentSettings
 from .storage import Database
@@ -52,6 +60,9 @@ DOWNLOAD_CONCURRENCY = (
 HEAD_BYTES = 1024  # 内存里留的文件头长度，够所有格式的识别用
 WRITE_BUFFER_BYTES = 256 * 1024  # 攒够这么多再写一次盘
 TEMP_PREFIX = ".partial-"
+DURATION_TIMEOUT_SECONDS = 5.0
+"""读一个音频文件时长的时限（秒）。正常的 20 MB 文件在本机是几十毫秒以内，构造过的文件可以到数秒；超时当作读
+不出。线程停不下来，超时后它仍会跑完，见 `Fetcher._duration()`。"""
 CLEANUP_INTERVAL_SECONDS = 3600  # 清理过期附件与孤儿文件的间隔
 ORPHAN_GRACE_SECONDS = 3600
 """附件表没有引用、修改时间早于这么久之前的文件就是孤儿，直接删（保存期限只用于有记录的附件）。一小时的余量
@@ -79,6 +90,7 @@ class AttachmentStatus(StrEnum):
     STORED = "stored"
     FAILED = "failed"
     TOO_LARGE = "too_large"
+    TOO_LONG = "too_long"  # 音频文件的时长超过上限（`[attachments].max_audio_seconds`）
     UNSUPPORTED = "unsupported"
     SKIPPED = "skipped"
     EXPIRED = "expired"
@@ -100,6 +112,10 @@ HEIC = "image/heic"
 HEIF = "image/heif"
 PDF = "application/pdf"
 WAV = "audio/wav"
+MP3 = "audio/mpeg"
+M4A = "audio/m4a"
+FLAC = "audio/flac"
+OGG = "audio/ogg"  # 只认 Vorbis 与 Opus
 
 EXTENSIONS = {
     PNG: "png",
@@ -110,19 +126,33 @@ EXTENSIONS = {
     HEIF: "heif",
     PDF: "pdf",
     WAV: "wav",
+    MP3: "mp3",
+    M4A: "m4a",
+    FLAC: "flac",
+    OGG: "ogg",
 }
 KNOWN_TYPES = frozenset(EXTENSIONS)
 """按文件头认得的格式。"""
 
+AUDIO_TYPES = frozenset((WAV, MP3, M4A, FLAC, OGG))
+"""认得的音频格式。以文件发来时种类是 `AttachmentKind.FILE`，靠 MIME 与其它文件区分；QQ 语音只认其中的 WAV。"""
+
 _HEIC_BRANDS = frozenset((b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx"))
 _HEIF_BRANDS = frozenset((b"mif1", b"msf1", b"heif"))
+_M4A_BRANDS = frozenset((b"M4A ", b"M4B "))
+# 通用的 MP4 主品牌：音频与视频都用，只凭文件头分不出来，要靠扩展名提示。
+_GENERIC_MP4_BRANDS = frozenset((b"isom", b"iso2", b"mp41", b"mp42"))
 # PDF 的文件头行：`%PDF-` 加版本号再换行；规范允许它之前有少量杂字节（在前 1024 字节内）。只出现
 # 「%PDF-」几个字、后面不是版本号加换行的（如普通文本里提到它）不算。
 _PDF_HEADER = re.compile(rb"%PDF-[12]\.[0-9][\r\n]")
 
 
-def detect_format(data: bytes) -> str | None:
-    """按文件头判断实际格式，返回 MIME 类型；不是 `KNOWN_TYPES` 里的格式时返回 `None`。"""
+def detect_format(data: bytes, *, extension: str | None = None) -> str | None:
+    """按文件头判断实际格式，返回 MIME 类型；不是 `KNOWN_TYPES` 里的格式时返回 `None`。
+
+    `extension` 是调用方给的扩展名提示（平台给的文件名里的，不可信），只用来在同一种容器里分辨：主品牌是通用
+    MP4 品牌的文件，只有提示是 `m4a` 时才当作 M4A 音频（同样的容器也装视频）。其余一律只看文件头。
+    """
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return PNG
     if data.startswith(b"\xff\xd8\xff"):
@@ -144,21 +174,124 @@ def detect_format(data: bytes) -> str | None:
         # mif1 也是 AVIF 的主品牌之一；兼容品牌里有 avif 的认不出，按不支持处理。
         if brand in _HEIF_BRANDS and b"avif" not in data[12:64]:
             return HEIF
+        if brand in _M4A_BRANDS:
+            return M4A
+        hint = (extension or "").strip().lower().removeprefix(".")
+        if brand in _GENERIC_MP4_BRANDS and hint == "m4a":
+            return M4A
         return None
+    if data.startswith(b"fLaC"):
+        return FLAC
+    if data.startswith(b"OggS") and _ogg_codec_supported(data):
+        return OGG
+    if _id3v2_header(data) or _mp3_frame_header(data):
+        return MP3
     if _PDF_HEADER.search(data, 0, HEAD_BYTES + 16):
         return PDF
     return None
 
 
+def _ogg_codec_supported(data: bytes) -> bool:
+    """Ogg 的第一页装的是 Vorbis 或 Opus 的标识头。页头 27 字节，第 27 字节是分段表的长度，负载紧接在分段表之后。"""
+    if len(data) < 27 or data[4] != 0:  # 版本号只有 0
+        return False
+    segments = data[26]
+    if segments == 0:
+        return False
+    payload = data[27 + segments :]
+    return payload.startswith((b"\x01vorbis", b"OpusHead"))
+
+
+def _id3v2_header(data: bytes) -> bool:
+    """以合法的 ID3v2 标签头开头：`ID3`、主版本 2 到 4、修订号不是 0xFF，四个长度字节都是同步安全的（最高位为 0）。"""
+    return (
+        len(data) >= 10
+        and data.startswith(b"ID3")
+        and data[3] in (2, 3, 4)
+        and data[4] != 0xFF
+        and all(byte < 0x80 for byte in data[6:10])
+    )
+
+
+def _mp3_frame_header(data: bytes) -> bool:
+    """以合法的 MPEG 音频 Layer III 帧头开头：11 位帧同步，版本不是保留值，层是 Layer III，比特率索引不是 0（自由
+    格式）也不是 15（非法），采样率索引不是 3（保留）。ADTS 的 AAC 层位是 00，不会被认成 MP3。"""
+    if len(data) < 4 or data[0] != 0xFF or data[1] & 0xE0 != 0xE0:
+        return False
+    version = (data[1] >> 3) & 0b11
+    layer = (data[1] >> 1) & 0b11
+    bitrate = data[2] >> 4
+    sample_rate = (data[2] >> 2) & 0b11
+    return version != 0b01 and layer == 0b01 and bitrate not in (0, 15) and sample_rate != 0b11
+
+
 def effective_kind(declared: AttachmentKind, mime_type: str) -> AttachmentKind | None:
-    """按实际格式定种类：图片格式是图片，PDF 是文件，WAV 只在语音里认；对不上的返回 `None`（不支持）。"""
+    """按实际格式定种类：图片格式是图片，PDF 与音频是文件；声明是语音的只认 WAV（其它都返回 `None`）。对不上的
+    返回 `None`（不支持）。"""
+    if declared is AttachmentKind.VOICE:
+        return AttachmentKind.VOICE if mime_type == WAV else None
     if mime_type.startswith("image/"):
-        return AttachmentKind.IMAGE if declared is not AttachmentKind.VOICE else None
-    if mime_type == PDF:
-        return AttachmentKind.FILE if declared is not AttachmentKind.VOICE else None
-    if mime_type == WAV and declared is AttachmentKind.VOICE:
-        return AttachmentKind.VOICE
+        return AttachmentKind.IMAGE
+    if mime_type == PDF or mime_type in AUDIO_TYPES:
+        return AttachmentKind.FILE
     return None
+
+
+# ---- 音频时长 ----
+
+# 交给 tinytag 的「文件名」：它按扩展名选解析器（`check_magic_bytes=False` 时），这里给的是按我们自己识别出的格式
+# 定的固定名字，不用用户的原始文件名。`.mp3` 与 `.flac` 在 tinytag 里都由它的 ID3 解析器接手，再按扩展名与内容
+# 转给 MPEG 或 FLAC 的解析器。
+_TINYTAG_NAMES = {
+    MP3: "audio.mp3",
+    M4A: "audio.m4a",
+    FLAC: "audio.flac",
+    OGG: "audio.ogg",
+    WAV: "audio.wav",
+}
+_MAX_PLAUSIBLE_SECONDS = 30 * 24 * 3600
+"""读出的时长超过这么久（30 天）的不可信，当作读不出：100 MB 以内的真实音频远到不了，也免得写库时整数溢出。"""
+
+
+def audio_duration(path: Path, mime_type: str) -> float | None:
+    """读本地音频文件 `path` 的时长（秒，不舍入：和上限比较要用它，毫秒整数只用于记录），`mime_type` 是 `detect_format()` 识别出的格式（`AUDIO_TYPES` 之一）。
+
+    用 tinytag 读，只要时长，不读标签与封面；解析器按 `mime_type` 选（见 `_TINYTAG_NAMES`）。读不出（不是音频格式、
+    打不开、不是普通文件、解析出错，时长为空、不是正的有限数或大得不合理）时返回 `None`。同步执行，调用方决定在
+    哪里调用。日志只记异常类型，不记文件名与路径。
+    """
+    name = _TINYTAG_NAMES.get(mime_type)
+    if name is None:
+        return None
+    try:
+        # 不跟随符号链接、不阻塞地打开，确认是普通文件再读（理由同 `MediaStore.read()`）。
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as exc:
+        logger.info("没能打开音频文件读时长：%s", type(exc).__name__)
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            tag = TinyTag.get(
+                filename=name,
+                file_obj=file,
+                tags=False,
+                duration=True,
+                image=False,
+                check_magic_bytes=False,
+            )
+        seconds = tag.duration
+        if seconds is None or not math.isfinite(seconds):
+            return None
+        if not 0 < seconds <= _MAX_PLAUSIBLE_SECONDS:
+            return None
+    except Exception as exc:  # noqa: BLE001  第三方库解析不可信的输入，抛什么都可能；一律当作读不出，只记类型
+        logger.info("没能读出音频的时长：%s", type(exc).__name__)
+        return None
+    finally:
+        os.close(fd)
+    return float(seconds)
 
 
 # ---- 数据 ----
@@ -196,6 +329,7 @@ class Acquired:
     path: str | None  # 用户目录里的文件名
     filename: str | None = field(repr=False)
     text: str = field(repr=False)
+    duration_ms: int | None = None  # 音频文件的时长（毫秒），读出来了才有
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -218,6 +352,8 @@ class AttachmentRecord:
     """原件在回答它的那一轮实际交给过模型（`journal.set_given()`）。"""
     generated: bool = False
     """模型在那一轮里画的图：挂在助手的回复上，而不是用户消息上（`journal.add_generated_images()`）。"""
+    duration_ms: int | None = None
+    """音频文件的时长（毫秒）；不是音频文件、或没读出时长的为空。"""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -280,8 +416,9 @@ def text_version(
     size: int | None = None,
     filename: str | None = None,
     asr_text: str | None = None,
+    duration_ms: int | None = None,
 ) -> str:
-    """一个附件的文字版。"""
+    """一个附件的文字版。`duration_ms` 只用于音频文件。"""
     match kind:
         case AttachmentKind.IMAGE:
             label = image_label(quoted)
@@ -298,7 +435,13 @@ def text_version(
             spoken = " ".join((asr_text or "").split())
             return f"{VOICE_PREFIX}{spoken}" if spoken else VOICE_UNRECOGNIZED
         case AttachmentKind.FILE:
-            return file_text(filename=filename, mime_type=mime_type, size=size, status=status)
+            return file_text(
+                filename=filename,
+                mime_type=mime_type,
+                size=size,
+                status=status,
+                duration_ms=duration_ms,
+            )
         case _:
             return f"[{_UNSUPPORTED_LABELS[kind]}，暂不支持查看]"
 
@@ -310,11 +453,18 @@ def file_text(
     size: int | None,
     status: AttachmentStatus,
     summary: str | None = None,
+    duration_ms: int | None = None,
 ) -> str:
-    """文件的文字版，如「[文件：名字，PDF，1.2 MB]」；有摘要时在后面接上「。摘要：……」。"""
+    """文件的文字版，如「[文件：名字，PDF，1.2 MB]」「[文件：名字，音频，3 分 20 秒，4.6 MB]」；有摘要时在后面接上
+    「。摘要：……」。时长只在音频文件上写。"""
     details = [_one_line(filename, _FILENAME_CHARS)] if filename else []
+    audio = mime_type in AUDIO_TYPES
     if mime_type == PDF:
         details.append("PDF")
+    elif audio:
+        details.append("音频")
+        if duration_ms is not None:
+            details.append(human_duration(duration_ms))
     if size is not None:
         details.append(human_size(size))
     match status:
@@ -322,7 +472,9 @@ def file_text(
             details.append("没能下载")
         case AttachmentStatus.TOO_LARGE:
             details.append("文件太大，没能查看")
-        case AttachmentStatus.STORED | AttachmentStatus.EXPIRED if mime_type == PDF:
+        case AttachmentStatus.TOO_LONG:
+            details.append("音频太长，没能收听")
+        case AttachmentStatus.STORED | AttachmentStatus.EXPIRED if mime_type == PDF or audio:
             pass
         case _:
             details.append("暂不支持查看这种文件")
@@ -340,7 +492,7 @@ def history_text(record: AttachmentRecord) -> str:
     """历史里不给原件时，一个附件的文字版。
 
     原件在回答它的那一轮实际交给过模型时（`record.given`，按那一轮最终的请求记下）：说明里写清楚这一点，这里只
-    保留描述、摘要或识别文本，没有时只保留这条说明。没有这个记录的（当时给的就是文字版、下载失败、太大、不支持、
+    保留描述、摘要或识别文本，没有时只保留这条说明（音频文件只有这条说明）。没有这个记录的（当时给的就是文字版、下载失败、太大、不支持、
     那一轮被取消等）照旧用当时的文字版（`record.text`），不声称给过。
 
     模型自己画的图（`record.generated`）写成「[你之前画的图片：画面描述]」，接在那条回复的文字后面。
@@ -372,6 +524,13 @@ def history_text(record: AttachmentRecord) -> str:
             if record.description:
                 return f"[{head}，这里只保留摘要：{record.description}]"
             return f"[{head}，{_ONLY_THIS_NOTE}]"
+        case AttachmentKind.FILE if record.mime_type in AUDIO_TYPES:
+            # 音频文件不写摘要、不转写，只留这条说明。
+            details = [_one_line(record.filename, _FILENAME_CHARS)] if record.filename else []
+            if record.duration_ms is not None:
+                details.append(human_duration(record.duration_ms))
+            label = f"音频文件：{'，'.join(details)}" if details else "音频文件"
+            return f"[{label}。原声{_GIVEN_BEFORE}，{_ONLY_THIS_NOTE}]"
         case _:
             return record.text
 
@@ -390,6 +549,7 @@ def marker(record: AttachmentRecord) -> str:
                 mime_type=record.mime_type,
                 size=record.size,
                 status=record.status,
+                duration_ms=record.duration_ms,
             )
         case _:
             return record.text
@@ -401,6 +561,19 @@ def human_size(size: int) -> str:
     if size < 1024 * 1024:
         return f"{size / 1024:.0f} KB"
     return f"{size / (1024 * 1024):.1f} MB"
+
+
+def human_duration(ms: int) -> str:
+    """时长的写法：「45 秒」「3 分 20 秒」「3 分钟」「1 小时 2 分钟」「1 小时」。按秒四舍五入，不到 1 秒的写成
+    1 秒；一小时以上只写到分。分是最后一个单位时写「分钟」（单独的「10 分」读起来像分数）。"""
+    seconds = max(1, (ms + 500) // 1000)
+    if seconds < 60:
+        return f"{seconds} 秒"
+    minutes, rest = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} 分 {rest} 秒" if rest else f"{minutes} 分钟"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} 小时 {minutes} 分钟" if minutes else f"{hours} 小时"
 
 
 def _one_line(text: str, limit: int) -> str:
@@ -526,6 +699,11 @@ class MediaStore:
         if _TEMP_NAME.fullmatch(temp) is None:
             return None
         return self._inside(media_dir, temp)
+
+    def temp_path(self, media_dir: str, temp: str) -> Path | None:
+        """`create_temp()` 建的临时文件的路径（只用来读，如读音频的时长）；名字不对、不在这个用户的目录里，或目录是
+        符号链接时返回 `None`。"""
+        return self._temp(media_dir, temp)
 
     def commit(self, media_dir: str, temp: str, mime_type: str) -> str:
         """把临时文件改名成正式的附件，返回它的文件名（附件表里存的就是它）。"""
@@ -837,6 +1015,7 @@ def _acquired(
     mime_type: str | None = None,
     size: int | None = None,
     path: str | None = None,
+    duration_ms: int | None = None,
 ) -> Acquired:
     kind = item.kind if kind is None else kind
     size = item.size if size is None and path is None else size
@@ -848,6 +1027,7 @@ def _acquired(
         size=size,
         filename=item.filename,
         asr_text=item.asr_text,
+        duration_ms=duration_ms,
     )
     return Acquired(
         position=position,
@@ -859,6 +1039,7 @@ def _acquired(
         path=path,
         filename=item.filename,
         text=text,
+        duration_ms=duration_ms,
     )
 
 
@@ -923,6 +1104,11 @@ class _Spool:
             fd, self._fd = self._fd, None
             _close_fd(fd)
 
+    def temp_path(self) -> Path | None:
+        """临时文件的路径，只给读音频时长用（`Fetcher._duration()`）；要在 `close()` 之后、`commit()` 之前取。"""
+        assert self._temp is not None, "要先 create()"
+        return self._store.temp_path(self._media_dir, self._temp)
+
     def commit(self, mime_type: str) -> str:
         """改名成正式的附件，把它交给调用方（之后不再由这里清理）。"""
         assert self._temp is not None, "要先 create()"
@@ -951,6 +1137,7 @@ class _Spool:
 
 
 _close_fd = os.close  # 测试替换它来数关闭的次数
+_read_duration = audio_duration  # 测试替换它来控制读时长要多久
 
 
 class Fetcher:
@@ -983,9 +1170,14 @@ class Fetcher:
         wanted: frozenset[AttachmentKind],
         label: str,
         allowed: Callable[[], Awaitable[bool]] | None = None,
+        audio_files: bool = False,
     ) -> list[Acquired]:
         """处理一条消息的附件，存进用户目录 `media_dir`，按原来的顺序返回。`wanted` 是用得上原件的种类，其余不下载；`label` 是记日志
         用的用户称呼。单个附件的预期内的失败只体现在它自己的结果里。
+
+        `audio_files` 是有没有谁用得上以文件发来的音频（MP3、M4A 等，不是 QQ 语音）：用不上时这类文件不保存，记成
+        不支持；用得上时声明为图片或文件的附件也都下载，识别出是音频后读时长，超过 `max_audio_seconds` 的记
+        `too_long`、读不出的记不支持，都不保存。
 
         `allowed` 是授权的复查（接线层用 `access.chat_allowed()` 实现）：每个附件拿到下载槽位之后、发请求之前
         调用一次。槽位占满时附件要排队，排队期间用户可能被停用、服务可能被暂停；不可用时这一件按「没有下载」
@@ -995,7 +1187,9 @@ class Fetcher:
         存下、还没交出去的文件，再把异常抛出去。
         """
         tasks = [
-            asyncio.create_task(self._one(media_dir, index, item, wanted, label, allowed))
+            asyncio.create_task(
+                self._one(media_dir, index, item, wanted, label, allowed, audio_files=audio_files)
+            )
             for index, item in enumerate(attachments)
         ]
         for task in tasks:
@@ -1055,6 +1249,8 @@ class Fetcher:
         wanted: frozenset[AttachmentKind],
         label: str,
         allowed: Callable[[], Awaitable[bool]] | None = None,
+        *,
+        audio_files: bool = False,
     ) -> Acquired:
         def result(
             status: AttachmentStatus,
@@ -1063,17 +1259,27 @@ class Fetcher:
             mime_type: str | None = None,
             size: int | None = None,
             path: str | None = None,
+            duration_ms: int | None = None,
         ) -> Acquired:
             return _acquired(
-                item, position, status, kind=kind, mime_type=mime_type, size=size, path=path
+                item,
+                position,
+                status,
+                kind=kind,
+                mime_type=mime_type,
+                size=size,
+                path=path,
+                duration_ms=duration_ms,
             )
 
         if item.kind not in SUPPORTED_KINDS:
             return result(AttachmentStatus.UNSUPPORTED)
         url = item.wav_url if item.kind is AttachmentKind.VOICE else item.url
         # 图片与文件的声明都不可信（PNG 可能以文件发来，PDF 可能标成图片），预筛用同一条规则：只要有谁
-        # 用得上图片或文件的原件，两种声明都下载，下载后再按文件头定种类。
-        want = bool(wanted & _VISUAL) if item.kind in _VISUAL else item.kind in wanted
+        # 用得上图片或文件的原件，或用得上音频文件，两种声明都下载，下载后再按文件头定种类。
+        want = (
+            bool(wanted & _VISUAL) or audio_files if item.kind in _VISUAL else item.kind in wanted
+        )
         if not want or not url:
             return result(AttachmentStatus.SKIPPED)
         max_bytes = self._settings.max_bytes
@@ -1097,13 +1303,54 @@ class Fetcher:
             spool.create()
             head, size = await self._download(url, spool, max_bytes)
             spool.close()
-            mime_type = detect_format(head)
+            mime_type = detect_format(head, extension=item.extension)
             kind = None if mime_type is None else effective_kind(item.kind, mime_type)
             if mime_type is None or kind is None:
                 return result(AttachmentStatus.UNSUPPORTED, size=size)
+            duration_ms: int | None = None
+            if (
+                kind is not AttachmentKind.VOICE
+                and not (wanted & _VISUAL)
+                and not (kind is AttachmentKind.FILE and mime_type in AUDIO_TYPES)
+            ):
+                # 只为探测音频才下载的（没人用得上图片与文件的原件），实际不是音频：不保存，按「用不上」记。
+                return result(AttachmentStatus.SKIPPED)
+            if kind is AttachmentKind.FILE and mime_type in AUDIO_TYPES:
+                # 不保存的音频文件也带上格式与大小（超过上限的还有时长），之后按它们给用户说明。
+                if not audio_files:
+                    return result(
+                        AttachmentStatus.UNSUPPORTED, kind=kind, mime_type=mime_type, size=size
+                    )
+                # 要在改名成正式文件之前读：读不出、太长的都不保存。先用没舍入的秒数和上限比较，
+                # 毫秒整数只用于记录；换算后为 0 的也当作读不出。
+                seconds = await self._duration(spool, mime_type)
+                duration_ms = None if seconds is None else round(seconds * 1000)
+                if seconds is None or not duration_ms:
+                    logger.info("用户 %s 的音频文件读不出时长，没有保存", label)
+                    return result(
+                        AttachmentStatus.UNSUPPORTED, kind=kind, mime_type=mime_type, size=size
+                    )
+                if seconds > self._settings.max_audio_seconds:
+                    logger.info(
+                        "用户 %s 的音频文件超过 %d 秒，没有保存",
+                        label,
+                        self._settings.max_audio_seconds,
+                    )
+                    return result(
+                        AttachmentStatus.TOO_LONG,
+                        kind=kind,
+                        mime_type=mime_type,
+                        size=size,
+                        duration_ms=duration_ms,
+                    )
             path = spool.commit(mime_type)
             return result(
-                AttachmentStatus.STORED, kind=kind, mime_type=mime_type, size=size, path=path
+                AttachmentStatus.STORED,
+                kind=kind,
+                mime_type=mime_type,
+                size=size,
+                path=path,
+                duration_ms=duration_ms,
             )
         except DownloadTooLargeError:
             logger.info("用户 %s 的附件超过 %d MB，没有下载完", label, self._settings.max_size_mb)
@@ -1127,6 +1374,34 @@ class Fetcher:
             finally:
                 self.busy -= 1  # 无论收尾出了什么错，槽位都要还
                 self._slots.release()
+
+    async def _duration(self, spool: _Spool, mime_type: str) -> float | None:
+        """在线程里读临时文件的音频时长（秒），最多等 `DURATION_TIMEOUT_SECONDS`；读不出或超时返回 `None`。
+
+        这是「文件操作不进线程」（见 `_Spool`）的例外：tinytag 解析构造过的文件可能要几百毫秒到数秒，同步做会卡住
+        所有用户的事件循环。被取消或超时时不等线程（不 `shield`，`finally` 里也不等它），协程照常走 `_one()` 的
+        `finally`：丢掉临时文件、归还槽位，线程自己跑完、结果丢弃。这样是安全的：
+
+        - 线程用的描述符是它自己只读打开、自己关闭的（`audio_duration()`），不碰临时文件的写描述符；调用这里之前
+          `_Spool.close()` 已经关掉了写描述符，线程与落盘不共用任何描述符。
+        - 临时文件名是随机的（`create_temp()` 用 `O_EXCL` 新建），不会被别的下载复用；线程晚一步打开时只会打不开，
+          或读到它自己那一份。
+        - POSIX 上删掉一个还开着的文件没有问题，线程读完关闭后空间才释放。
+        - 槽位在协程的 `finally` 里归还，与线程无关；线程池里排队的任务被撤掉也不会让槽位不归还。
+
+        代价：线程停不下来，超时或被取消后它仍可能占着一个执行器线程与 CPU 直到解析结束，这里不去解决。关停时
+        `asyncio.run()` 收尾会等默认执行器里的线程跑完，所以关停最多被它拖到解析结束。
+        """
+        path = spool.temp_path()
+        if path is None:
+            return None
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_read_duration, path, mime_type), DURATION_TIMEOUT_SECONDS
+            )
+        except TimeoutError:
+            logger.warning("读音频文件的时长超时，按读不出处理")
+            return None
 
     def _report_host(self, label: str, exc: HostRefusedError) -> None:
         if self._on_host_refused is None:

@@ -861,6 +861,47 @@ async def test_image_audio_and_pdf_are_inlined_as_base64() -> None:
     ]
 
 
+@pytest.mark.parametrize("mime", ["audio/mpeg", "audio/m4a", "audio/flac", "audio/ogg"])
+async def test_audio_files_are_inlined_with_their_mime_type(mime: str) -> None:
+    # 以文件发来的音频：标签在前，原声在后，原样带上识别出的 MIME。
+    data = b"-audio-file-"
+    server = streaming(
+        [created(), start(0, "model_output"), text(0, "好"), stop(0), completed("completed")]
+    )
+    request = with_parts(TextPart("[文件：a，音频，3 分钟，12 B]"), AudioPart(data, mime))
+
+    events = [event async for event in model_on(server).stream(request)]
+
+    assert events[-1] == DONE
+    assert server.body()["input"][0]["content"] == [
+        {"type": "text", "text": "[文件：a，音频，3 分钟，12 B]"},
+        {"type": "audio", "data": b64(data), "mime_type": mime},
+    ]
+    assert mime in INPUT_LIMITS[Provider.GEMINI].audio_types
+
+
+@pytest.mark.parametrize("mime", ["audio/aac", "audio/webm", "audio/x-wav", "audio/mp3"])
+async def test_audio_type_outside_the_listed_ones_fails_without_a_request(mime: str) -> None:
+    server = streaming([created(), completed("completed")])
+
+    with pytest.raises(ModelError) as info:
+        async for _ in model_on(server).stream(with_parts(AudioPart(b"-audio-", mime))):
+            pass
+
+    assert info.value.kind is ErrorKind.UNSUPPORTED
+    assert server.requests == []
+
+
+def test_gemini_hears_wav_and_the_detected_audio_file_formats() -> None:
+    assert INPUT_LIMITS[Provider.GEMINI].audio_types == {
+        "audio/wav",
+        "audio/mpeg",
+        "audio/m4a",
+        "audio/flac",
+        "audio/ogg",
+    }
+
+
 async def test_image_type_outside_the_documented_list_fails_without_a_request() -> None:
     server = streaming([created(), completed("completed")])
 

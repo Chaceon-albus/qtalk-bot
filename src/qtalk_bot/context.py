@@ -4,13 +4,14 @@
 
 **能处理吗**（`accepts()`）：原件已存到本地，模型的 `inputs` 声明了这种输入，服务商接口接受这种实际的 MIME
 类型（`llm.INPUT_LIMITS`），按 base64 计的大小也在它对单个附件的上限之内（`InputLimits.item_limit()`：内联合计的
-上限，图片还有单图上限）。图片要 `image`，PDF 要 `file`，语音的 WAV 要 `audio`。
+上限，图片还有单图上限）。图片要 `image`，PDF 要 `file`，语音的 WAV 与以文件发来的音频（种类是文件、MIME 在
+`media.AUDIO_TYPES` 里）要 `audio`（`input_modality()`）。
 
 **放得进**（`fit()`）：一个模型按这一轮附件的顺序，把能接收的原件依次放进服务商的内联预算，放不下的跳过。
 下面说的「能处理」都指放得进，而不是单件能接收。
 
 **候选**（`plan_turn()`）：
-1. 「必须照顾」的附件是这一轮里已存下的图片与文件（PDF），以及原声已存下、却没有识别文本的语音。每个模型
+1. 「必须照顾」的附件是这一轮里已存下的图片与文件（PDF 与音频文件），以及原声已存下、却没有识别文本的语音。每个模型
    数一数它能处理其中几个，取能处理得最多的那些模型；一个也处理不了时（包括这一轮没有这些附件）就是全部模型。
 2. 有识别文本的语音不影响候选：照常由决策按内容选模型，选中能收音频的就给原声，收不了的就给识别文本。
 3. 只留下实际能收到可答内容的模型（文字、放得进的原件、有识别文本的语音）；一个都没有时这一轮只发说明。
@@ -21,8 +22,9 @@
 收到的内容里也要有可答的。否则不换它。
 
 **上下文**（`RequestBuilder`）：当前这一轮按选中模型的能力给原件或文字版；历史里最近
-`[attachments] history_turns` 轮的图片在模型能处理、本地文件还在时给原件，其余一律文字版（音频和文件在历史里
-只给文字版，免得每轮都重复花 token）。原件按「当前这一轮优先、历史从新到旧」占用服务商的内联上限，放不下的
+`[attachments] history_turns` 轮的图片在模型能处理、本地文件还在时给原件，其余一律文字版（语音、音频文件和 PDF
+在历史里只给文字版，免得每轮都重复花 token）。本轮的音频文件给原声时，前面带上它的文字版作标签（文件名、时长、
+大小），和 PDF 一样。原件按「当前这一轮优先、历史从新到旧」占用服务商的内联上限，放不下的
 退回文字版。连续的同一角色的消息合成一条（攒批后一轮有多条用户消息）。
 
 历史里的每条用户消息最前面加一行发送时间标记（`prompt.sent_time_mark()`：「[发送时间：2026-11-19 21:40 星期四]」，
@@ -54,7 +56,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from . import texts
-from .config import ModelSettings
+from .config import DEFAULT_MAX_AUDIO_SECONDS, ModelSettings
 from .faces import clean
 from .journal import CURRENT_TURN, HistoryEntry, position
 from .llm import (
@@ -72,6 +74,7 @@ from .llm import (
     inline_size,
 )
 from .media import (
+    AUDIO_TYPES,
     PDF,
     VOICE_UNRECOGNIZED,
     AttachmentKind,
@@ -94,16 +97,34 @@ from .prompt import (
 MAX_REFERABLE_IMAGES = 10
 """系统提示词里「可以引用的图片」最多列几张（从新到旧）。"""
 
-_MODALITIES = {
-    AttachmentKind.IMAGE: Modality.IMAGE,
-    AttachmentKind.VOICE: Modality.AUDIO,
-    AttachmentKind.FILE: Modality.FILE,
-}
+
+def input_modality(record: AttachmentRecord) -> Modality | None:
+    """这个附件交给模型时算哪种输入：图片是 `image`，语音与音频文件是 `audio`，其余文件（PDF）是 `file`；不支持的
+    种类（视频、卡片等）为 `None`。按种类加实际的 MIME 定：音频文件的种类是文件，靠 MIME 区分。"""
+    match record.kind:
+        case AttachmentKind.IMAGE:
+            return Modality.IMAGE
+        case AttachmentKind.VOICE:
+            return Modality.AUDIO
+        case AttachmentKind.FILE:
+            return Modality.AUDIO if is_audio_file(record) else Modality.FILE
+        case _:
+            return None
+
+
+def is_audio_file(record: AttachmentRecord) -> bool:
+    """以文件发来的音频（不是 QQ 语音）。"""
+    return record.kind is AttachmentKind.FILE and record.mime_type in AUDIO_TYPES
+
+
+def listens(models: Sequence[ModelSettings]) -> bool:
+    """有没有模型声明了 `audio` 输入（配置校验保证只有收音频的服务商能声明它）。"""
+    return any(Modality.AUDIO in model.inputs for model in models)
 
 
 def takes(model: ModelSettings, record: AttachmentRecord) -> bool:
     """`model` 收不收这种附件：原件已存到本地、`inputs` 声明了这种输入、服务商接受这种实际格式（不看大小）。"""
-    modality = _MODALITIES.get(record.kind)
+    modality = input_modality(record)
     return (
         modality is not None
         and record.status is AttachmentStatus.STORED
@@ -122,12 +143,12 @@ def accepts(model: ModelSettings, record: AttachmentRecord) -> bool:
 def _item_limit(model: ModelSettings, record: AttachmentRecord) -> int:
     """`model` 的服务商对这个附件这种输入的单件上限（按 base64 计）；不是图片、语音、文件的按内联合计的上限。"""
     limits = INPUT_LIMITS[model.provider]
-    modality = _MODALITIES.get(record.kind)
+    modality = input_modality(record)
     return limits.max_inline_bytes if modality is None else limits.item_limit(modality)
 
 
 def _required(current: Sequence[AttachmentRecord]) -> list[AttachmentRecord]:
-    """必须照顾的附件：已存下的图片与 PDF，以及原声已存下、却没有识别文本的语音（收不了音频的模型只能看到
+    """必须照顾的附件：已存下的图片与文件（PDF、音频文件），以及原声已存下、却没有识别文本的语音（收不了音频的模型只能看到
     「未识别出文字」，同批的文字不能替它作答）。有识别文本的语音不影响候选。"""
     return [
         r
@@ -183,11 +204,12 @@ def explain(
     given: Collection[int],
     missing: Collection[int] = (),
     max_size_mb: int,
+    max_audio_seconds: int = DEFAULT_MAX_AUDIO_SECONDS,
 ) -> tuple[str, ...]:
     """要告诉用户的情况（去重，按出现的顺序）。
 
     `viewers` 是要交给的模型（最终的请求时就是选中的那一个），`given` 是实际给了原件的附件，`missing` 是记录
-    还在、本地文件却读不到的附件，`models` 是配置里的全部模型（用来判断是不是没有谁收这种格式）。
+    还在、本地文件却读不到的附件，`models` 是配置里的全部模型（用来判断是不是没有谁收这种格式、有没有谁能听）。
     """
     notices: list[str] = []
 
@@ -204,10 +226,15 @@ def explain(
                 notice(texts.ATTACHMENT_FAILED)
             case _, AttachmentStatus.TOO_LARGE:
                 notice(texts.attachment_too_large(max_size_mb))
+            case _, AttachmentStatus.TOO_LONG:
+                notice(texts.audio_too_long(max_audio_seconds))
             case AttachmentKind.IMAGE, AttachmentStatus.UNSUPPORTED:
                 notice(texts.IMAGE_FORMAT_UNSUPPORTED)
-            case kind, _ if kind not in _MODALITIES:
+            case _ if input_modality(record) is None:
                 notice(texts.UNSUPPORTED)
+            case AttachmentKind.FILE, AttachmentStatus.UNSUPPORTED if is_audio_file(record):
+                # 有模型能听时才会下载、读时长，这时的「不支持」就是读不出来。
+                notice(texts.AUDIO_UNREADABLE if listens(models) else texts.AUDIO_UNSUPPORTED)
             case _ if record.id in given:
                 pass
             case _:
@@ -240,7 +267,9 @@ def _why_not_given(
         return texts.IMAGE_FORMAT_UNSUPPORTED if format_problem else texts.IMAGE_UNAVAILABLE
     if record.mime_type == PDF and record.status is AttachmentStatus.STORED:
         return texts.FILE_UNAVAILABLE
-    return texts.FILE_UNSUPPORTED
+    if is_audio_file(record):
+        return texts.AUDIO_UNSUPPORTED
+    return texts.FILE_UNSUPPORTED_OR_AUDIO if listens(models) else texts.FILE_UNSUPPORTED
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +290,7 @@ def plan_turn(
     *,
     max_size_mb: int,
     announce: Collection[int] | None = None,
+    max_audio_seconds: int = DEFAULT_MAX_AUDIO_SECONDS,
 ) -> TurnPlan:
     """按这一轮的消息与附件筛选候选模型。规则见模块 docstring。
 
@@ -284,6 +314,7 @@ def plan_turn(
         viewers=candidates,
         given=viewable,
         max_size_mb=max_size_mb,
+        max_audio_seconds=max_audio_seconds,
     )
     return TurnPlan(tuple(m.name for m in candidates), notices, bool(able))
 
@@ -406,6 +437,7 @@ class RequestBuilder:
         models: Sequence[ModelSettings] = (),
         announce: Collection[int] | None = None,
         max_size_mb: int = 20,
+        max_audio_seconds: int = DEFAULT_MAX_AUDIO_SECONDS,
         memory: Memory | None = None,
         drawing_possible: bool = True,
         reminders: ReminderBrief | None = None,
@@ -428,6 +460,7 @@ class RequestBuilder:
         self._models = models
         self._announce = announce
         self._max_size_mb = max_size_mb
+        self._max_audio_seconds = max_audio_seconds
         self._memory = memory
         # 整个部署里有没有模型能画图：不能画图的请求据此选系统提示词里的说明（`prompt.NO_DRAWING` 或
         # `prompt.NO_DRAWING_AT_ALL`）。
@@ -516,6 +549,7 @@ class RequestBuilder:
             given=originals.keys(),
             missing=missing,
             max_size_mb=self._max_size_mb,
+            max_audio_seconds=self._max_audio_seconds,
         )
         given = frozenset(r.id for r in records if r.id in originals)
         return Built(
@@ -658,6 +692,10 @@ def _parts(
                 # 文字版里有文件名与大小，放在文件前面当作标签。
                 parts.append(_text(record.text))
                 parts.append(FilePart(data, record.mime_type))
+            case AttachmentKind.FILE if is_audio_file(record):
+                # 同上，文字版里还有时长。
+                parts.append(_text(record.text))
+                parts.append(AudioPart(data, record.mime_type))
             case _:
                 parts.append(_text(record.text))
     return _merge(parts)

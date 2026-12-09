@@ -108,6 +108,8 @@ DEFAULT_RETENTION_DAYS = 30
 MAX_RETENTION_DAYS = 3650
 DEFAULT_ATTACHMENT_HISTORY_TURNS = 3
 MAX_ATTACHMENT_HISTORY_TURNS = 20
+DEFAULT_MAX_AUDIO_SECONDS = 600
+MAX_MAX_AUDIO_SECONDS = 34200  # Gemini 一次请求里音频最长 9.5 小时
 MAX_EXTRA_DOWNLOAD_HOSTS = 32
 DEFAULT_WEB_IMAGE_MAX_SIZE_MB = 10
 MAX_WEB_IMAGE_MAX_SIZE_MB = 10  # QQ 素材库单张图片的上限
@@ -354,6 +356,8 @@ class AttachmentSettings:
             更早的只给文字版。音频与文件在历史里总是只给文字版。
         extra_download_hosts: 追加到内置下载白名单（QQ 的下载域名，见 `bot.py`）之后的域名后缀，已转成小写；
             它本身和它的子域名都放行。平台换了下载域名、管理员收到提醒并确认可信后加在这里。
+        max_audio_seconds: 以文件发来的音频（MP3、M4A 等）的时长上限（秒）；超过的不保存、不交给模型。QQ 语音
+            不受它限制。
     """
 
     max_size_mb: int = DEFAULT_ATTACHMENT_MAX_SIZE_MB
@@ -361,6 +365,7 @@ class AttachmentSettings:
     retention_days: int = DEFAULT_RETENTION_DAYS
     history_turns: int = DEFAULT_ATTACHMENT_HISTORY_TURNS
     extra_download_hosts: tuple[str, ...] = ()
+    max_audio_seconds: int = DEFAULT_MAX_AUDIO_SECONDS
 
     @property
     def max_bytes(self) -> int:
@@ -1123,6 +1128,9 @@ def _parse_attachments(table: _Table) -> AttachmentSettings | None:
         table, "history_turns", DEFAULT_ATTACHMENT_HISTORY_TURNS, 0, MAX_ATTACHMENT_HISTORY_TURNS
     )
     extra_hosts = _parse_download_hosts(table, "extra_download_hosts")
+    max_audio_seconds = _positive_int(
+        table, "max_audio_seconds", DEFAULT_MAX_AUDIO_SECONDS, MAX_MAX_AUDIO_SECONDS
+    )
     table.finish()
     if (
         max_size_mb is None
@@ -1130,6 +1138,7 @@ def _parse_attachments(table: _Table) -> AttachmentSettings | None:
         or retention_days is None
         or history_turns is None
         or extra_hosts is None
+        or max_audio_seconds is None
     ):
         return None
     return AttachmentSettings(
@@ -1138,6 +1147,7 @@ def _parse_attachments(table: _Table) -> AttachmentSettings | None:
         retention_days=retention_days,
         history_turns=history_turns,
         extra_download_hosts=extra_hosts,
+        max_audio_seconds=max_audio_seconds,
     )
 
 

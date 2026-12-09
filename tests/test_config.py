@@ -1193,9 +1193,22 @@ def test_attachments_defaults_and_values(tmp_path: Path) -> None:
     assert settings.attachments.max_bytes == 5 * 1024 * 1024
 
 
+def test_max_audio_seconds_default_and_bounds(tmp_path: Path) -> None:
+    assert load_settings(write_config(tmp_path, "")).attachments.max_audio_seconds == 600
+    for value in (1, 600, 34200):  # 上限是 Gemini 一次能收的 9.5 小时
+        text = f"[attachments]\nmax_audio_seconds = {value}\n"
+        settings = load_settings(write_config(tmp_path, text, f"audio-{value}.toml"))
+        assert settings.attachments.max_audio_seconds == value
+
+
 @pytest.mark.parametrize(
     ("text", "problem"),
     [
+        ("max_audio_seconds = 0", "attachments.max_audio_seconds：应为正整数"),
+        ("max_audio_seconds = -1", "attachments.max_audio_seconds：应为正整数"),
+        ("max_audio_seconds = 34201", "attachments.max_audio_seconds：不能大于 34200"),
+        ("max_audio_seconds = 1.5", "attachments.max_audio_seconds：应为整数，实际是浮点数"),
+        ('max_audio_seconds = "600"', "attachments.max_audio_seconds：应为整数，实际是字符串"),
         ("max_size_mb = 0", "attachments.max_size_mb：应为正整数"),
         ("max_size_mb = 101", "attachments.max_size_mb：不能大于 100"),
         (

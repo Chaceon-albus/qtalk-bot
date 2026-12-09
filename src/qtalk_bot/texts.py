@@ -14,6 +14,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .journal import UsagePurpose, UsageSummary, UsageTotals
+from .media import human_duration
 from .triggers import LAST_DAY, Calendar, Interval, IntervalUnit, Once, Trigger, local_of
 
 ADMIN_NAME = "管理员"
@@ -90,6 +91,18 @@ IMAGE_FORMAT_UNSUPPORTED = "这张图片的格式暂不支持，换成截图或 
 IMAGE_UNAVAILABLE = "这次看不了图片，可以用文字描述一下图里的内容。"
 
 FILE_UNSUPPORTED = "暂不支持查看这个文件，目前只能看 PDF。"
+
+FILE_UNSUPPORTED_OR_AUDIO = "暂不支持查看这个文件，目前只能看 PDF 和常见格式的音频（MP3、M4A 等）。"
+"""同 `FILE_UNSUPPORTED`，有模型能听音频文件时用。"""
+
+
+def audio_too_long(max_audio_seconds: int) -> str:
+    return f"有音频超过了 {human_duration(max_audio_seconds * 1000)}，太长了，没能收听。"
+
+
+AUDIO_UNSUPPORTED = "暂不支持收听音频文件。"
+
+AUDIO_UNREADABLE = "这个音频文件没能读出来，可以换成 MP3 或 M4A 再发一次试试。"
 
 FILE_UNAVAILABLE = "暂不支持查看 PDF 文件。"
 

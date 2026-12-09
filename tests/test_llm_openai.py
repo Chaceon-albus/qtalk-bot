@@ -916,8 +916,13 @@ async def test_image_and_pdf_are_inlined_as_data_urls() -> None:
 
 @pytest.mark.parametrize(
     "part",
-    [AudioPart(WAV_BYTES, "audio/wav"), ImagePart(b"GIF89a", "image/gif")],
-    ids=["audio", "gif"],
+    [
+        AudioPart(WAV_BYTES, "audio/wav"),
+        AudioPart(b"ID3-mp3", "audio/mpeg"),
+        FilePart(b"ID3-mp3", "audio/mpeg"),
+        ImagePart(b"GIF89a", "image/gif"),
+    ],
+    ids=["audio", "audio_file", "audio_file_as_a_file", "gif"],
 )
 async def test_unsupported_input_fails_without_a_request(part: Part) -> None:
     server = streaming([CREATED, MEDIA_COMPLETED])

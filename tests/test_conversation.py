@@ -24,6 +24,7 @@ from qtalk_bot.access import User, UserStatus
 from qtalk_bot.batching import Batcher
 from qtalk_bot.config import (
     DEFAULT_FILE_INSTRUCTIONS,
+    DEFAULT_MAX_AUDIO_SECONDS,
     DEFAULT_PERSONA,
     AttachmentSettings,
     ChatSettings,
@@ -2235,6 +2236,7 @@ def media_chat(
     clock: ManualClock | None = None,
     persona_extra: str = "",
     bot_name: str | None = None,
+    max_audio_seconds: int = DEFAULT_MAX_AUDIO_SECONDS,
 ) -> Conversation:
     """第一个模型是默认模型；每个模型带上它声明的 `inputs`。`clock` 不为空时用作过程消息与「正在输入」的时钟。
     `persona_extra` 给每个模型都配上。"""
@@ -2253,7 +2255,7 @@ def media_chat(
         for index, (model, inputs) in enumerate(models)
     ]
     decisions = None if decider is None else DecisionSettings(provider=Provider.GEMINI, model="d")
-    attachments = AttachmentSettings(history_turns=image_turns)
+    attachments = AttachmentSettings(history_turns=image_turns, max_audio_seconds=max_audio_seconds)
     return Conversation(
         db,
         admin_openid=ADMIN,

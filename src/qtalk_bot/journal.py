@@ -240,8 +240,8 @@ def add_attachment(
     describe_status = DescribeStatus.PENDING.value if describe else None
     row = conn.execute(
         "INSERT INTO attachments (user_id, message_id, position, quoted, kind, status, mime_type,"
-        " size, path, filename, text, describe_status, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        " size, path, filename, text, describe_status, created_at, duration_ms)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         (
             user_id,
             message_id,
@@ -256,6 +256,7 @@ def add_attachment(
             item.text,
             describe_status,
             now,
+            item.duration_ms,
         ),
     ).fetchone()
     return AttachmentRecord(
@@ -269,6 +270,7 @@ def add_attachment(
         path=item.path,
         text=item.text,
         filename=item.filename,
+        duration_ms=item.duration_ms,
     )
 
 
@@ -278,7 +280,7 @@ def update_attachment(
     """按下载的结果改写先写进去的占位（`media.placeholders()`），按（消息，位置）找到那一行。"""
     conn.execute(
         "UPDATE attachments SET kind = ?, status = ?, mime_type = ?, size = ?, path = ?, text = ?,"
-        " describe_status = ? WHERE user_id = ? AND message_id = ? AND position = ?",
+        " describe_status = ?, duration_ms = ? WHERE user_id = ? AND message_id = ? AND position = ?",
         (
             item.kind.value,
             item.status.value,
@@ -287,6 +289,7 @@ def update_attachment(
             item.path,
             item.text,
             DescribeStatus.PENDING.value if describe else None,
+            item.duration_ms,
             user_id,
             message_id,
             item.position,
@@ -297,7 +300,7 @@ def update_attachment(
 # generated：附件挂在助手的回复上，就是那一轮里模型画的图（见 `storage.py` 里 `attachments` 表的注释）。
 _ATTACHMENT_COLUMNS = (
     "id, message_id, kind, status, quoted, mime_type, size, path, text, filename, description,"
-    " given, coalesce((SELECT m.role = 'assistant' FROM messages AS m"
+    " given, duration_ms, coalesce((SELECT m.role = 'assistant' FROM messages AS m"
     " WHERE m.id = attachments.message_id), 0) AS generated"
 )
 
@@ -317,6 +320,7 @@ def _record(row: sqlite3.Row) -> AttachmentRecord:
         description=row["description"],
         given=bool(row["given"]),
         generated=bool(row["generated"]),
+        duration_ms=row["duration_ms"],
     )
 
 

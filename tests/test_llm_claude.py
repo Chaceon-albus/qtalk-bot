@@ -922,11 +922,20 @@ LARGEST_IMAGE = 7_500_000  # base64 后正好 10_000_000 字节
     "part",
     [
         AudioPart(WAV_BYTES, "audio/wav"),
+        AudioPart(b"ID3-mp3", "audio/mpeg"),
         ImagePart(b"GIF89a", "image/gif"),
         ImagePart(b"\0" * (LARGEST_IMAGE + 1), "image/png"),
         FilePart(WAV_BYTES, "audio/wav"),
+        FilePart(b"ID3-mp3", "audio/mpeg"),
     ],
-    ids=["audio", "gif", "image_over_the_single_image_limit", "file_of_another_type"],
+    ids=[
+        "audio",
+        "audio_file",
+        "gif",
+        "image_over_the_single_image_limit",
+        "file_of_another_type",
+        "audio_file_as_a_file",
+    ],
 )
 async def test_unsupported_input_fails_without_a_request(part: Part) -> None:
     server = streaming(answer("好"))

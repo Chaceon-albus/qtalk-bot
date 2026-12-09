@@ -1245,6 +1245,8 @@ class Conversation:
                 AttachmentKind.VOICE
             )  # 决策接口收音频：没有对话模型能听，也要存下原声交给决策
         self._wanted = frozenset(wanted)  # 用得上原件、要下载的种类
+        # 有对话模型能听时才保存以文件发来的音频（MP3、M4A 等）。决策收音频不算：音频文件不交给决策。
+        self._audio_files = Modality.AUDIO in inputs
 
     def user_lock(self, user_id: int) -> AbstractAsyncContextManager[None]:
         """这个用户的串行锁（轮次、按钮的点击都在它里面）。到点发提醒、回复授权互动也拿它（`reminders.py`），与他的
@@ -2025,7 +2027,14 @@ class Conversation:
         models = self._router.models
         max_size_mb = self._attachments.max_size_mb
         announce = frozenset(begun.message_ids)  # 只就这一批说明情况，之前的已经说明过
-        plan = plan_turn(models, begun.current, max_size_mb=max_size_mb, announce=announce)
+        max_audio_seconds = self._attachments.max_audio_seconds
+        plan = plan_turn(
+            models,
+            begun.current,
+            max_size_mb=max_size_mb,
+            announce=announce,
+            max_audio_seconds=max_audio_seconds,
+        )
         if not plan.answerable:
             if plan.notices:
                 await _send_notice(channel, "\n".join(plan.notices), user)
@@ -2054,6 +2063,7 @@ class Conversation:
             models=models,
             announce=announce,
             max_size_mb=max_size_mb,
+            max_audio_seconds=max_audio_seconds,
             drawing_possible=any(self._draws(model.image_generation) for model in models),
             reminders=begun.reminders,
             web_images_possible=self._image_fetcher is not None,
@@ -2224,6 +2234,7 @@ class Conversation:
             wanted=self._wanted,
             label=user.label,
             allowed=allowed,
+            audio_files=self._audio_files,
         )
 
     def _discard(self, user: User, acquired: Sequence[Sequence[Acquired]]) -> None:

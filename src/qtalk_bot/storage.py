@@ -551,10 +551,66 @@ def _v2(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE reminder_send_items ADD COLUMN result TEXT")
 
 
-MIGRATIONS: tuple[Migration, ...] = (_V1, _v2)
+# 附件表的第 3 版：列的含义见 `_V1` 里 `attachments` 的注释，这一版的改动是：
+# - status 加 too_long：以文件发来的音频（MP3、M4A 等，种类是 file，靠 mime_type 区分）时长超过
+#   [attachments].max_audio_seconds，没有保存（path 为空）。读不出时长、或没有模型用得上音频文件的记 unsupported。
+#   不保存的音频文件也记着 mime_type 与 size，too_long 的还记着 duration_ms，给用户的说明靠它们。
+# - duration_ms：音频文件的时长（毫秒，非负），保存了的与 too_long 的有，其余（含 QQ 语音、旧行）为空。
+_ATTACHMENTS_V3 = """
+CREATE TABLE attachments_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users (id),
+    message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    quoted INTEGER NOT NULL CHECK (quoted IN (0, 1)),
+    kind TEXT NOT NULL
+        CHECK (kind IN ('image', 'voice', 'file', 'video', 'card', 'chat_history', 'other')),
+    status TEXT NOT NULL
+        CHECK (status IN ('stored', 'failed', 'too_large', 'too_long', 'unsupported', 'skipped',
+            'expired')),
+    mime_type TEXT,
+    size INTEGER CHECK (size >= 0),
+    path TEXT,
+    filename TEXT,
+    text TEXT NOT NULL,
+    describe_status TEXT CHECK (describe_status IN ('pending', 'done', 'failed')),
+    created_at INTEGER NOT NULL,
+    description TEXT,
+    given INTEGER NOT NULL DEFAULT 0 CHECK (given IN (0, 1)),
+    duration_ms INTEGER CHECK (duration_ms >= 0),
+    CHECK ((status = 'stored') = (path IS NOT NULL)),
+    UNIQUE (message_id, position)
+) STRICT
+"""
+
+_ATTACHMENTS_COLUMNS = (
+    "id, user_id, message_id, position, quoted, kind, status, mime_type, size, path, filename,"
+    " text, describe_status, created_at, description, given"
+)
+
+# 写法与 `_V1` 里的一字不差（见 `_FAILURES_INDEXES` 的注释）。
+_ATTACHMENTS_INDEXES = (
+    "CREATE INDEX attachments_by_user ON attachments (user_id, message_id)",
+    "CREATE INDEX attachments_by_time ON attachments (created_at) WHERE path IS NOT NULL",
+)
+
+
+def _v3(conn: sqlite3.Connection) -> None:
+    """以文件发来的音频：
+
+    - `attachments.status` 加 `too_long`（音频文件的时长超过 `[attachments].max_audio_seconds`，没有保存）；
+    - `attachments.duration_ms`：音频文件的时长（毫秒），其余为空；旧行都为空。
+
+    CHECK 约束改不了，`attachments` 按官方的做法重建（`_rebuild()`），列、外键、索引（含部分索引）、`AUTOINCREMENT`
+    的计数与数据照旧，新列在重建时一起加上。"""
+    _rebuild(conn, "attachments", _ATTACHMENTS_V3, _ATTACHMENTS_COLUMNS, _ATTACHMENTS_INDEXES)
+
+
+MIGRATIONS: tuple[Migration, ...] = (_V1, _v2, _v3)
 """本程序的迁移列表。第 1 项是全部表的初始结构；之后的改动在末尾追加，已发布的不能修改或删除。
 
-第 2 项（`_v2()`）：定时任务的用量用途与失败原因、发出记录的种类、开始发送的时刻与结果。"""
+第 2 项（`_v2()`）：定时任务的用量用途与失败原因、发出记录的种类、开始发送的时刻与结果。
+第 3 项（`_v3()`）：附件的状态加 `too_long`，附件表加音频的时长 `duration_ms`。"""
 
 
 class StorageError(Exception):

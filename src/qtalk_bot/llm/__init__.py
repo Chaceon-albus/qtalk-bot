@@ -146,12 +146,14 @@ INPUT_LIMITS: Mapping[Provider, InputLimits] = {
         max_inline_bytes=50 * _MIB,
     ),
     # Interactions API：文档列的图片类型是 PNG、JPEG、WEBP、HEIC、HEIF（SDK 的类型还多列了 GIF、BMP、TIFF，
-    # 以文档为准）；音频接受 WAV；PDF 单个 50 MB。内联数据时整个请求（含提示词）不超过 20 MB，给文字留 1 MB。
+    # 以文档为准）；音频收 WAV（QQ 语音）与以文件发来的 MP3、M4A、FLAC、Ogg（文档列了 13 种，这里只列我们按文件头
+    # 认得出的，2026-12-08 查自 https://aistudio.google.com/docs/audio.md，SDK 的 AudioContentMimeType 里也有这几个
+    # 值）；PDF 单个 50 MB。内联数据时整个请求（含提示词）不超过 20 MB，给文字留 1 MB。
     Provider.GEMINI: InputLimits(
         image_types=frozenset(
             ("image/png", "image/jpeg", "image/webp", "image/heic", "image/heif")
         ),
-        audio_types=frozenset(("audio/wav",)),
+        audio_types=frozenset(("audio/wav", "audio/mpeg", "audio/m4a", "audio/flac", "audio/ogg")),
         file_types=frozenset(("application/pdf",)),
         max_inline_bytes=19 * _MIB,
     ),

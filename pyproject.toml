@@ -12,6 +12,7 @@ dependencies = [
     "openai>=3.55.1",
     "pyqbot",
     "socksio>=1,<2",
+    "tinytag>=2.3.2,<3",
 ]
 
 [build-system]

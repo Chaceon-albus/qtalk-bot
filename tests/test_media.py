@@ -90,7 +90,7 @@ def test_format_comes_from_the_file_header(data: bytes, expected: str | None) ->
         (AttachmentKind.IMAGE, PDF, AttachmentKind.FILE),  # 标成图片的 PDF
         (AttachmentKind.FILE, PDF, AttachmentKind.FILE),
         (AttachmentKind.VOICE, WAV, AttachmentKind.VOICE),
-        (AttachmentKind.FILE, WAV, None),
+        (AttachmentKind.FILE, WAV, AttachmentKind.FILE),  # 以文件发来的 WAV 是音频文件
         (AttachmentKind.VOICE, PNG, None),
     ],
 )

@@ -833,6 +833,7 @@ EXPECTED_COLUMNS = {
         "created_at",
         "description",
         "given",
+        "duration_ms",
     ],
     "topics": [
         "id",
@@ -974,16 +975,17 @@ EXPECTED_FOREIGN_KEYS = {
 }
 
 
-def test_there_are_exactly_two_migrations() -> None:
+def test_there_are_exactly_three_migrations() -> None:
     # 已发布的迁移只能在末尾追加：改表结构要加下一项，不能改已有的。改了这里的数字，也要相应地补上从上一版升级的测试
-    # （第 2 版的见 `test_v1_database_is_upgraded_to_v2_keeping_every_row`）。
-    assert len(MIGRATIONS) == 2
+    # （第 2 版的见 `test_v1_database_is_upgraded_to_v2_keeping_every_row`，第 3 版的见
+    # `test_v2_database_is_upgraded_to_v3_keeping_every_attachment`）。
+    assert len(MIGRATIONS) == 3
 
 
 async def test_default_migrations_open_a_fresh_database(db_path: Path) -> None:
     async with await Database.open(db_path):
         pass
-    assert user_version(db_path) == 2
+    assert user_version(db_path) == 3
 
 
 async def test_fresh_database_has_exactly_the_expected_schema(db_path: Path) -> None:
@@ -1101,7 +1103,7 @@ async def test_database_with_a_higher_version_is_refused_untouched(
         conn.execute("CREATE TABLE media_relocations (user_id INTEGER PRIMARY KEY) STRICT")
         conn.execute("PRAGMA user_version = 19")
     conn.close()
-    with pytest.raises(StorageError, match="数据库版本 19 高于程序支持的最高版本 2"):
+    with pytest.raises(StorageError, match="数据库版本 19 高于程序支持的最高版本 3"):
         await Database.open(db_path)
     assert user_version(db_path) == 19
     assert table_names(db_path) == {"media_relocations"}
@@ -1128,9 +1130,9 @@ async def test_before_migration_hook_runs_once_when_a_later_version_is_added(
         await old.execute("INSERT INTO refusals (openid, refused_at) VALUES ('FAKE-OPENID', 1)")
     async with await Database.open(existing, migrations=later, before_migration=hook) as db:
         kept = await db.fetch_all("SELECT openid FROM refusals")
-    assert calls == [(existing.resolve(), 2, False)]  # 在升级之前、拿到的是真实路径与旧版本
+    assert calls == [(existing.resolve(), 3, False)]  # 在升级之前、拿到的是真实路径与旧版本
     assert [row["openid"] for row in kept] == ["FAKE-OPENID"]
-    assert user_version(existing) == 3
+    assert user_version(existing) == 4
 
     calls.clear()
     async with await Database.open(existing, migrations=later, before_migration=hook):
@@ -1138,7 +1140,7 @@ async def test_before_migration_hook_runs_once_when_a_later_version_is_added(
     async with await Database.open(tmp_path / "fresh.db", migrations=later, before_migration=hook):
         pass  # 新建的空库
     assert calls == []
-    assert user_version(tmp_path / "fresh.db") == 3
+    assert user_version(tmp_path / "fresh.db") == 4
 
 
 async def test_send_records_reject_bad_rows_and_follow_their_reply(db_path: Path) -> None:
@@ -1278,12 +1280,12 @@ async def test_v1_database_is_upgraded_to_v2_keeping_every_row(tmp_path: Path) -
         }
     assert user_version(path) == 1
 
-    async with await Database.open(path) as db:
+    async with await Database.open(path, migrations=MIGRATIONS[:2]) as db:
         assert await db.fetch_all("PRAGMA foreign_key_check") == []
     assert user_version(path) == 2
 
     fresh = tmp_path / "fresh.db"
-    async with await Database.open(fresh):
+    async with await Database.open(fresh, migrations=MIGRATIONS[:2]):
         pass
     with closing(sqlite3.connect(path)) as conn, closing(sqlite3.connect(fresh)) as new:
         # 升级上来的库与新建的库结构一模一样（含索引与部分索引的原文）。
@@ -1324,7 +1326,7 @@ async def test_v1_database_is_upgraded_to_v2_keeping_every_row(tmp_path: Path) -
         ).fetchone()
         assert sequence == 4
 
-    async with await Database.open(path) as db:
+    async with await Database.open(path, migrations=MIGRATIONS[:2]) as db:
         # 新的取值写得进去。
         await db.execute(
             "INSERT INTO usage (user_id, model, provider, provider_model, created_at, purpose)"
@@ -1394,3 +1396,124 @@ async def test_v1_database_is_upgraded_to_v2_keeping_every_row(tmp_path: Path) -
         await db.execute("DELETE FROM users WHERE id = 2")
         left = await db.fetch_all("SELECT DISTINCT user_id FROM reminder_failures")
         assert [row["user_id"] for row in left] == [1]
+
+
+# ---- 第 3 版：音频文件的时长与 too_long ----
+
+_V2_ATTACHMENTS = (
+    "id, user_id, message_id, position, quoted, kind, status, mime_type, size, path, filename,"
+    " text, describe_status, created_at, description, given"
+)
+
+
+def _fill_v2_attachments(conn: sqlite3.Connection) -> None:
+    """一个第 2 版的库里各种附件：存下的图片（有描述、给过原件）、过期的 PDF、太大的、不支持的、语音，以及挂在回复上的
+    生成的图；删掉过编号最大的一行，`AUTOINCREMENT` 的计数停在它上面。"""
+    conn.executescript(
+        """
+        INSERT INTO users (id, openid, name, joined_at, media_dir)
+            VALUES (1, 'FAKE-OPENID-A', '小王', 0, '0123456789abcdef0123456789abcdef');
+        INSERT INTO messages (id, user_id, role, content, created_at) VALUES (1, 1, 'user', '看看', 10);
+        INSERT INTO messages (id, user_id, role, content, reply_to, model, finish, delivery,
+            created_at) VALUES (2, 1, 'assistant', '好', 1, 'main', 'completed', 'streamed', 11);
+        INSERT INTO attachments (user_id, message_id, position, quoted, kind, status, mime_type,
+            size, path, filename, text, describe_status, created_at, description, given) VALUES
+            (1, 1, 0, 0, 'image', 'stored', 'image/png', 10, 'a.png', NULL, '[图片：猫]', 'done',
+                10, '猫', 1),
+            (1, 1, 1, 1, 'image', 'too_large', NULL, 99, NULL, NULL, '[被引用的图片，文件太大]',
+                NULL, 10, NULL, 0),
+            (1, 1, 2, 0, 'file', 'expired', 'application/pdf', 20, NULL, '报告.pdf', '[文件]',
+                'pending', 10, NULL, 0),
+            (1, 1, 3, 0, 'file', 'unsupported', NULL, 5, NULL, 'a.docx', '[文件]', NULL, 10, NULL, 0),
+            (1, 1, 4, 0, 'voice', 'skipped', NULL, NULL, NULL, NULL, '[语音] 你好', NULL, 10, NULL, 0),
+            (1, 2, 0, 0, 'image', 'stored', 'image/png', 30, 'b.png', NULL, '[生成的图片：狗]', 'done',
+                11, '狗', 0),
+            (1, 1, 5, 0, 'video', 'unsupported', NULL, NULL, NULL, NULL, '[视频]', NULL, 10, NULL, 0);
+        DELETE FROM attachments WHERE id = 7;
+        """
+    )
+
+
+def _attachment_indexes(conn: sqlite3.Connection) -> set[tuple[str, str | None]]:
+    return set(
+        conn.execute(
+            "SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'attachments'"
+        ).fetchall()
+    )
+
+
+async def test_v2_database_is_upgraded_to_v3_keeping_every_attachment(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    async with await Database.open(path, migrations=MIGRATIONS[:2]) as old:
+        await old.transaction(_fill_v2_attachments)
+    with closing(sqlite3.connect(path)) as conn:
+        rows_before = _rows(conn, "attachments", _V2_ATTACHMENTS)
+        indexes_before = _attachment_indexes(conn)
+        keys_before = conn.execute("PRAGMA foreign_key_list(attachments)").fetchall()
+    assert user_version(path) == 2
+    assert len(rows_before) == 6
+    assert {name for name, _ in indexes_before} == {
+        "attachments_by_user",
+        "attachments_by_time",
+        "sqlite_autoindex_attachments_1",  # UNIQUE (message_id, position)
+    }
+
+    async with await Database.open(path) as db:
+        assert await db.fetch_all("PRAGMA foreign_key_check") == []
+    assert user_version(path) == 3
+
+    fresh = tmp_path / "fresh.db"
+    async with await Database.open(fresh):
+        pass
+    with closing(sqlite3.connect(path)) as conn, closing(sqlite3.connect(fresh)) as new:
+        # 升级上来的库与新建的库结构一模一样（含索引与部分索引的原文）。
+        assert _schema(conn) == _schema(new)
+        # 行与编号照旧，旧行的时长为空。
+        assert _rows(conn, "attachments", _V2_ATTACHMENTS) == rows_before
+        assert _rows(conn, "attachments", "id, duration_ms") == [
+            (number, None) for number in (1, 2, 3, 4, 5, 6)
+        ]
+        assert _attachment_indexes(conn) == indexes_before
+        assert conn.execute("PRAGMA foreign_key_list(attachments)").fetchall() == keys_before
+        # 编号不复用：删掉过的第 7 号不会再分出去。
+        (sequence,) = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'attachments'"
+        ).fetchone()
+        assert sequence == 7
+
+    insert = (
+        "INSERT INTO attachments (user_id, message_id, position, quoted, kind, status, mime_type,"
+        " size, path, text, created_at, duration_ms) VALUES (1, 1, ?, 0, 'file', ?, 'audio/mpeg',"
+        " 100, ?, '[文件]', 20, ?)"
+    )
+    async with await Database.open(path) as db:
+        # 新的取值与新列写得进去，接着第 7 号往后编。
+        await db.execute(insert, (6, "too_long", None, 700_000))
+        await db.execute(insert, (7, "stored", "c.mp3", 3_000))
+        await db.execute(insert, (8, "unsupported", None, None))
+        added = await db.fetch_all(
+            "SELECT id, status, duration_ms FROM attachments WHERE id > 6 ORDER BY id"
+        )
+        assert [tuple(row) for row in added] == [
+            (8, "too_long", 700_000),
+            (9, "stored", 3_000),
+            (10, "unsupported", None),
+        ]
+        # 约束照样拦住不合法的值：未知的状态、负的时长、存下了却没有文件、没存却有文件。
+        bad = [
+            (9, "too_short", None, 1),
+            (9, "too_long", None, -1),
+            (9, "stored", None, 1),
+            (9, "too_long", "d.mp3", 1),
+        ]
+        for row in bad:
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+                await db.execute(insert, row)
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):  # 同一条消息里位置不能重复
+            await db.execute(insert, (0, "too_long", None, 1))
+        with pytest.raises(sqlite3.IntegrityError):  # STRICT：时长只能是整数
+            await db.execute(insert, (9, "too_long", None, "长"))
+        # 外键照旧：删掉消息时它的附件随之删掉。
+        await db.execute("DELETE FROM messages WHERE id = 2")
+        left = await db.fetch_all("SELECT DISTINCT message_id FROM attachments")
+        assert [row["message_id"] for row in left] == [1]
