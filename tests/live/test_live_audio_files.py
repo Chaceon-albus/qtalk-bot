@@ -78,6 +78,9 @@ GEMINI = "gemini"  # 配置里的内部名字
 MP3_URL = "https://grouptalk.c2c.qq.com/f/live-recording"
 TURN_TIMEOUT = 300  # 秒：回归时失败而不是挂起
 PREVIEW_CHARS = 40
+# 思考的 token 也算在输出里：一句话的回答实测用到 186–702 个（docs/design/live-tests.md 的「音频文件的实测」），
+# 512 可能被思考占满而拿不到正文。
+MAX_OUTPUT_TOKENS = 2048
 
 
 @pytest.fixture
@@ -125,7 +128,7 @@ async def test_gemini_hears_each_audio_file_format(
                 (TextPart(label_of(name, data, mime)), AudioPart(data, mime), TextPart(QUESTION)),
             ),
         ),
-        max_output_tokens=512,
+        max_output_tokens=MAX_OUTPUT_TOKENS,
     )
 
     pieces: list[str] = []
