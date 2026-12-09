@@ -2,7 +2,7 @@
 
 写代码时依赖的服务商接口、模型与 QQ 平台的行为，各条注明了出处与查证的时间。
 
-Decisions API、模型、内置搜索、思考摘要与过程标记这四节里没有另注日期的条目是 2026-11-18 查自官方文档，经摘要工具读取，当时没有实际调用过；Claude 一节是 2026-11-24 查自官方文档的原文；QQ 平台一节的出处写在那一节里。之后的实际调用见 [live-tests.md](live-tests.md) 与各模块的文件。这些接口都很新，写代码前以官方文档为准。
+Decisions API、模型、内置搜索、思考摘要与过程标记这四节里没有另注日期的条目是 2026-11-18 查自官方文档，经摘要工具读取，当时没有实际调用过；Claude 一节是 2026-11-24 查自官方文档的原文；「Gemini 的音频输入」与「tinytag」两节是 2026-12-08 查的，出处写在各节里；QQ 平台一节的出处写在那一节里。之后的实际调用见 [live-tests.md](live-tests.md) 与各模块的文件。这些接口都很新，写代码前以官方文档为准。
 
 ## Decisions API
 
@@ -35,6 +35,22 @@ Decisions API、模型、内置搜索、思考摘要与过程标记这四节里�
 语音转写：OpenAI 是 `gpt-transcribe`，Gemini 是 `gemini-3.5-transcribe`；Gemini 的通用模型也能直接收音频。
 
 文档：[gpt-6.2-sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol)、[gpt-6-luna](https://developers.openai.com/api/docs/models/gpt-6-luna)、[gemini-4-hydrogen](https://aistudio.google.com/docs/models/gemini-4-hydrogen.md)、[OpenAI 语音转写](https://developers.openai.com/api/docs/guides/speech-to-text)、[Gemini 语音转写](https://aistudio.google.com/docs/transcribe.md)。
+
+## Gemini 的音频输入
+
+2026-12-08 查自官方文档。本项目怎样用见[「附件」的「音频文件」](attachments.md#音频文件)。
+
+- **格式**：WAV `audio/wav`、MP3 `audio/mp3`、AIFF `audio/aiff`、AAC `audio/aac`、OGG `audio/ogg`、FLAC `audio/flac`、MPEG `audio/mpeg`、M4A `audio/m4a`、L16 `audio/l16`、Opus `audio/opus`、ALAW `audio/alaw`、MULAW `audio/mulaw`、WebM `audio/webm`。Decisions 接口收同样的 13 种。
+- **计量与长度**：每秒音频 32 个 token（1 分钟 1,920 个）；一次请求最多 9.5 小时的音频。音频降采样到 16 Kbps，多声道合成单声道。能理解非语音的声音。
+- **大小**：内联数据时整个请求不超过 20 MB；更大的用 Files API（单个文件 2 GB、每个项目 20 GB、保存 48 小时），内容块里用 `uri` 代替 `data`。
+- **Interactions 的内容块**：`type: "audio"`，`data`（base64）或 `uri`，`mime_type`；另有 `channels`、`sample_rate`、`processing`。`processing` 写 `{"type": "static", "start_offset": …, "end_offset": …}` 可以只取一段，只按截取的时长计费。
+- **价格**：`gemini-4-hydrogen` 的模型页只有一档输入价（每百万 token 1.50 美元），音频没有单独的价格。
+
+文档：[音频](https://aistudio.google.com/docs/audio.md)、[Interactions 接口](https://aistudio.google.com/api-reference/interactions-api)、[Files API](https://aistudio.google.com/docs/files.md)、[gemini-4-hydrogen](https://aistudio.google.com/docs/models/gemini-4-hydrogen.md)、[Decisions](https://aistudio.google.com/docs/decisions-api.md)。
+
+## tinytag
+
+读音频文件时长用的依赖：2.3.2，MIT 许可，纯 Python，没有运行时依赖，带类型标注（2026-12-08 查自 [PyPI](https://pypi.org/project/tinytag/)）。
 
 ## 内置搜索
 
