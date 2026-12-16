@@ -1,7 +1,7 @@
 """Gemini 的决策适配器：在 SDK 的 HTTP 层注入替身（`HttpOptions.httpx_async_client` 配 `httpx2.MockTransport`），
 喂给它 Decisions API 格式的响应，测到 SDK 真实的请求构造与响应解析，不访问网络。
 
-响应的形状照 google-genai 3.6.1 的类型定义（`google/genai/_gaos/types/decisions/`）、SDK 自带的测试与官方文档
+响应的形状照 google-genai 3.10.0 的类型定义（`google/genai/_gaos/types/decisions/`）、SDK 自带的测试与官方文档
 （安全拦截是 HTTP 400，`error.code` 为 `safety` 等）。
 """
 

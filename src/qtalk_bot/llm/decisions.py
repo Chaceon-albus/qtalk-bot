@@ -111,14 +111,15 @@ type DecisionMedia = ImagePart | AudioPart | FilePart
 _MIB = 1024 * 1024
 
 DECISION_INPUT_LIMITS: Mapping[Provider, InputLimits] = {
-    # Decisions API 的 `input` 只收字符串（SDK 3.55.1 的 `decision_create_params`）。
+    # Decisions API 的 `input` 是字符串或数组（SDK 3.70.0 的 `decision_create_params`）；数组里能带的媒体只有
+    # 图片，没有音频与文件。适配器只传字符串，不接入任何媒体。
     Provider.OPENAI: InputLimits(
         image_types=frozenset(),
         audio_types=frozenset(),
         file_types=frozenset(),
         max_inline_bytes=0,
     ),
-    # Decisions API 的 `input` 可以是内容块的数组（google-genai 3.6.1 的 `DecisionInputContentParam`：文字、图片、
+    # Decisions API 的 `input` 可以是内容块的数组（google-genai 3.10.0 的 `DecisionInputContentParam`：文字、图片、
     # 文档、音频、视频）。只接入了实际用到的音频（WAV）；内联数据时整个请求不超过 20 MB，与对话接口一样给文字留
     # 1 MB。
     Provider.GEMINI: InputLimits(

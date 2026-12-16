@@ -1,7 +1,7 @@
 """OpenAI 适配器：在 SDK 的 HTTP 层注入替身（`httpx2.MockTransport`），喂给它 Responses API 格式的 SSE，
 这样测到的是 SDK 真实的请求构造与流式解析，不访问网络。
 
-事件的形状照 SDK 3.55.1 的类型定义（`openai/types/responses/*_event.py`）与官方的流式事件文档。
+事件的形状照 SDK 3.70.0 的类型定义（`openai/types/responses/*_event.py`）与官方的流式事件文档。
 """
 
 import asyncio

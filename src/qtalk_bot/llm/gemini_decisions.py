@@ -13,7 +13,7 @@
 `questions` 是以题目名为键的对象。选择题是 `{"type": "choice", "criteria": {取值: 描述}}`，是非题是
 `{"type": "noul"}`。
 
-响应（google-genai 3.6.1 的 `google.genai.decisions`）：`answers` 是以题目名为键的对象，选择题的
+响应（google-genai 3.10.0 的 `google.genai.decisions`）：`answers` 是以题目名为键的对象，选择题的
 `probabilities` 是 `{取值: 概率}`，是非题的 `noul` 是成立的概率；`usage` 有 `total_input_tokens`、
 `total_output_tokens`（文档说恒为 0），命中缓存的输入在 `total_cached_tokens`（与 Interactions 共用同一个用量类型）。
 

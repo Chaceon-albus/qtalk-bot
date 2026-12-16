@@ -39,7 +39,7 @@ Responses API 不接受音频（文档只在 Chat Completions 里写了音频输
 - `reasoning` 与 `compaction` 的 `encrypted_content`（密文）；
 - `function_call` 与 `custom_tool_call` 的 `call_id`、`name`、参数（`arguments` / `input`）、`namespace`、
   `caller`（整块）：调用的身份与内容，`function_call_output` 的 `call_id` 也要与调用项的逐个相同；
-- `program` 的 `fingerprint`（SDK 3.55.1 的 `types/responses/response_output_item.py` 里注释写着必须原样带回）。
+- `program` 的 `fingerprint`（SDK 3.70.0 的 `types/responses/response_output_item.py` 里注释写着必须原样带回）。
 本项目不会收到的输出项类型（工具搜索、计算机操作、MCP、代码执行等）不为它们扩充清单：它们除 `id` 以外字符串的
 值（含其中的编号与说明文字）都清理，带着孤立代理码位时清理后照常带回、不会因此被预检拦下。只清理值，不清理对象的
 键：键里有孤立代理码位时，SDK 的 `to_dict()` 可能在清理之前就失败（例如 `tool_search_call.arguments` 的键），那时按
@@ -101,7 +101,7 @@ Responses API 不接受音频（文档只在 Chat Completions 里写了音频输
 以及关闭响应流时抛出的异常同样转成 `ModelError`（已有的 `ModelError` 不被盖掉；回答已经完整给出时，关闭
 出错不影响它），取消与调用方的关闭照常传播。
 
-额度用尽：错误体（SDK 3.55.1 的 `APIError.__init__` 从 `body["code"]` 取出，`_make_status_error()` 交给它的是
+额度用尽：错误体（SDK 3.70.0 的 `APIError.__init__` 从 `body["code"]` 取出，`_make_status_error()` 交给它的是
 响应体里的 `error` 对象）或流里 `error` 事件的 `code` 是 `insufficient_quota` 时，在 `ModelError` 上标出
 `quota_exhausted`（`is_quota_exhausted()`），分类照旧按状态码。只比较这个固定的字符串，不把上游的文字带出去。
 """
@@ -205,7 +205,7 @@ def is_quota_exhausted(exc: object) -> bool:
 _FAILED_CODES = {
     "server_error": ErrorKind.SERVER,
     "rate_limit_exceeded": ErrorKind.RATE_LIMIT,
-    # 内容策略类（SDK 3.55.1 的 `ResponseError.code` 取值里属于策略拦截的几种）：是输入的问题，不是服务出错。
+    # 内容策略类（SDK 3.70.0 的 `ResponseError.code` 取值里属于策略拦截的几种）：是输入的问题，不是服务出错。
     # `invalid_prompt` 是提示词被判为可能违反使用政策时给的码。
     "invalid_prompt": ErrorKind.BLOCKED,
     "bio_policy": ErrorKind.BLOCKED,

@@ -1,7 +1,7 @@
 """OpenAI 的决策适配器：在 SDK 的 HTTP 层注入替身（`httpx2.MockTransport`），喂给它 Decisions API 格式的
 响应，测到 SDK 真实的请求构造与响应解析，不访问网络。
 
-响应的形状照 SDK 3.55.1 的类型定义（`openai/types/decision.py`）与官方接口文档。
+响应的形状照 SDK 3.70.0 的类型定义（`openai/types/decision.py`）与官方接口文档。
 """
 
 import json

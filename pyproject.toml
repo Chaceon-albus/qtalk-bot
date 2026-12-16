@@ -7,9 +7,9 @@ authors = [{ name = "capric98" }]
 requires-python = ">=3.14"
 dependencies = [
     "anthropic>=2.14.0",
-    "google-genai>=3.6.1",
+    "google-genai>=3.10.0",
     "httpx2>=2.16,<3",
-    "openai>=3.55.1",
+    "openai>=3.70.0",
     "pyqbot",
     "socksio>=1,<2",
     "tinytag>=2.3.2,<3",

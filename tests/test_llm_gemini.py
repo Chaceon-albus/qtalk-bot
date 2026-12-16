@@ -1,7 +1,7 @@
 """Gemini 适配器：在 SDK 的 HTTP 层注入替身（`HttpOptions.httpx_async_client` 配 `httpx2.MockTransport`），
 喂给它 Interactions API 格式的 SSE，测到 SDK 真实的请求构造、流式解析与自动续写，不访问网络。
 
-事件的形状照 google-genai 3.6.1 的类型定义（`google/genai/_gaos/types/interactions/`）与官方流式文档里的
+事件的形状照 google-genai 3.10.0 的类型定义（`google/genai/_gaos/types/interactions/`）与官方流式文档里的
 示例（`event: step.delta` / `data: {...,"event_type":"step.delta"}`，最后是 `data: [DONE]`）。
 """
 

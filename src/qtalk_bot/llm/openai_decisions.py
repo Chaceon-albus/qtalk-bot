@@ -5,7 +5,7 @@
 请求：`input` 是一段文本（这个接口不收媒体，请求带着 `media` 时不发请求，抛 `UNSUPPORTED`）；`questions` 是数组，每道题带 `name`。选择题是 `{"type": "choice", "choices":
 [{"value", "description"}]}`，是非题是 `{"type": "predicate"}`。
 
-响应（SDK 3.55.1 的 `types/decision.py`）：`answers` 是数组，按题目的顺序，每项带回题目的 `name`；类型有
+响应（SDK 3.70.0 的 `types/decision.py`）：`answers` 是数组，按题目的顺序，每项带回题目的 `name`；类型有
 `choice`（`probabilities` 是 `{value, probability}` 的数组）、`predicate`（`probability`）、`score` 与
 `refusal`（这道题拒答，其余题照常）。`usage` 有 `input_tokens`、`output_tokens`，命中缓存的输入在
 `input_tokens_details.cached_tokens`。

@@ -82,7 +82,7 @@
 
 ## 各家的对话接口
 
-OpenAI 用 Responses API，Gemini 用 Interactions API，都关掉服务端存储（`store=False`）；Claude 用 Messages API，这个接口本来就不在服务端保存对话。三家都是流式，历史每次由本地完整带上。SDK 是 `openai` 3.55.1、`google-genai` 3.6.1 与 `anthropic` 2.14.0。各适配器的模块 docstring 写了请求的形状、处理的每种流式事件与出错的映射。
+OpenAI 用 Responses API，Gemini 用 Interactions API，都关掉服务端存储（`store=False`）；Claude 用 Messages API，这个接口本来就不在服务端保存对话。三家都是流式，历史每次由本地完整带上。SDK 是 `openai` 3.70.0、`google-genai` 3.10.0 与 `anthropic` 2.14.0。各适配器的模块 docstring 写了请求的形状、处理的每种流式事件与出错的映射。
 
 事件接口：调用方必须忽略不认识的事件，加事件类型时不必改已有的调用方。现有的事件除文字增量、用量、结束外，还有搜索进展与引用（见[「内置搜索与来源」](search-and-process.md#内置搜索与来源)）、调用工具前的说明与思考摘要（见[「过程的来源」](search-and-process.md#过程的来源)）、函数调用，以及空闲时限用的心跳（见[「对话的输出上限与时限」](#对话的输出上限与时限)）。消息内容是若干「部分」：文字、图片、音频、文件。
 
