@@ -954,7 +954,7 @@ def test_decisions_defaults(tmp_path: Path) -> None:
     settings = load_settings(write_config(tmp_path, text, models=False))
 
     assert settings.decisions == DecisionSettings(
-        provider=Provider.GEMINI, model="gemini-decision-1"
+        provider=Provider.GEMINI, model="gemini-decision-2"
     )
     decisions = settings.decisions
     assert decisions is not None

@@ -136,7 +136,7 @@ async def test_choice_question_request_and_answer() -> None:
     assert API_VERSION == "v1beta"
     assert sent.headers["x-goog-api-key"] == FAKE_KEY
     assert server.body == {
-        "model": "gemini-decision-1",
+        "model": "gemini-decision-2",
         "input": f'{{"latest": "{SECRET_TEXT}"}}',
         "questions": {
             "model": {
@@ -205,14 +205,14 @@ async def test_missing_question_is_still_a_malformed_call() -> None:
 
 async def test_custom_model_name_and_repr() -> None:
     server = replying(decision(damaged=noul(0.5)))
-    model = GeminiDecisionModel(client_on(server), model="gemini-decision-2")
+    model = GeminiDecisionModel(client_on(server), model="gemini-decision-1")
 
     await model.decide(request(DAMAGED))
 
-    assert server.body["model"] == "gemini-decision-2"
-    assert (model.provider, model.model) == (Provider.GEMINI, "gemini-decision-2")
+    assert server.body["model"] == "gemini-decision-1"
+    assert (model.provider, model.model) == (Provider.GEMINI, "gemini-decision-1")
     assert FAKE_KEY not in repr(model)
-    assert DEFAULT_MODEL == "gemini-decision-1"
+    assert DEFAULT_MODEL == "gemini-decision-2"
 
 
 @pytest.mark.parametrize(

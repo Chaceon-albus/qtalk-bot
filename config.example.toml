@@ -130,7 +130,7 @@ search = true
 # provider 只能是 "openai" 或 "gemini"：Claude 没有 Decisions 接口。
 [decisions]
 provider = "openai"       # "openai" 或 "gemini"
-# model = "gpt-6-luna"    # 不写时 openai 用 gpt-6-luna，gemini 用 gemini-decision-1
+# model = "gpt-6-luna"    # 不写时 openai 用 gpt-6-luna，gemini 用 gemini-decision-2
 timeout_seconds = 3.0     # 一次选择的时限，单位秒，最大 30；超时就不选，沿用上一轮的模型
 history_turns = 3         # 题目里带最近几轮对话，0 到 20
 switch_margin = 0.2       # 换模型所需的概率差，0 到 1；越大越不容易在两个模型之间来回切换

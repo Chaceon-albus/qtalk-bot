@@ -60,7 +60,7 @@ from .decisions import (
     usage_or_none,
 )
 
-DEFAULT_MODEL = "gemini-decision-1"
+DEFAULT_MODEL = "gemini-decision-2"
 API_VERSION = "v1beta"
 
 _BLOCK_CODES = frozenset(

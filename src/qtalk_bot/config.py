@@ -49,7 +49,7 @@ DEFAULT_CHAT_TIMEOUT_SECONDS = 1800
 # QQ 单聊被动回复的有效期约 60 分钟，从用户那条消息算起；之前还有决策、下载附件等，总时限要留出余量。
 MAX_CHAT_TIMEOUT_SECONDS = 3600
 
-DEFAULT_DECISION_MODELS = {Provider.OPENAI: "gpt-6-luna", Provider.GEMINI: "gemini-decision-1"}
+DEFAULT_DECISION_MODELS = {Provider.OPENAI: "gpt-6-luna", Provider.GEMINI: "gemini-decision-2"}
 DEFAULT_DECISION_INSTRUCTIONS = """判断用户刚发来的最新消息最适合交给哪一个模型回答。
 输入是 JSON：history 是这之前的若干轮对话，按时间排列，role 为 user 的是用户说的话，assistant 的是助手的回复；
 latest 是用户的最新消息（可能是连着发的几条），方括号里是附件的说明。
