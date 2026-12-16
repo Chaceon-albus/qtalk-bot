@@ -244,7 +244,7 @@
 
 ## SDK 升级后的实测（2026-12-15）
 
-`openai` 从 3.55.1 升到 3.70.0、`google-genai` 从 3.6.1 升到 3.10.0 之后，跑了 `tests/live/` 里 `test_live_models`、`test_live_functions`、`test_live_media`、`test_live_process`、`test_live_search`、`test_live_imagegen`、`test_live_audio_files` 中 OpenAI 与 Gemini 的用例（Claude 的 SDK 没有升级，没跑）：23 个调用真实接口的用例与 2 个素材自检都通过。两家的函数调用、图片、PDF、搜索与来源、出图，Gemini 的各种音频格式都正常。过程：Gemini 思考摘要 3 段、搜索计 9 次；OpenAI（`reasoning = "high"`）连跑两次都是说明 2 段、思考摘要 0 段，2026-11-19 同样的设置有 1 段；第二次打开了 WARNING 日志，带摘要的请求没有被拒。思考摘要相关的流式事件类型在新旧 SDK 里没有变化，这里按 OpenAI 的摘要本来就稀疏看待。
+`openai` 从 3.55.1 升到 3.70.0、`google-genai` 从 3.6.1 升到 3.10.0 之后，跑了 `tests/live/` 里 `test_live_models`、`test_live_functions`、`test_live_media`、`test_live_process`、`test_live_search`、`test_live_imagegen`、`test_live_audio_files` 中 OpenAI 与 Gemini 的用例（Claude 的 SDK 没有升级，没跑）：23 个调用真实接口的用例与 2 个素材自检都通过。两家的函数调用、图片、PDF、搜索与来源、出图，Gemini 的各种音频格式都正常。过程：Gemini 思考摘要 3 段、搜索计 9 次；OpenAI（`reasoning = "high"`）连跑两次都是说明 2 段、思考摘要 0 段，2026-11-19 同样的设置有 1 段；第二次打开了 WARNING 日志，带摘要的请求没有被拒。思考摘要相关的流式事件类型在新旧 SDK 里没有变化，这里按 OpenAI 的摘要本来就稀疏看待。两家的决策见[「Gemini Decision 2 的实测」](model-routing.md#gemini-decision-2-的实测2026-12-15)。
 
 ## 需要实测
 

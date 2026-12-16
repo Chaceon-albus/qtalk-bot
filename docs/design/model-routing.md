@@ -16,7 +16,7 @@
 
 ## 配置
 
-- `[decisions]`：不写这个表就不做决策，始终用默认模型（它不在候选里时用候选里排在最前面的）。字段是 `provider`（必填，只能是 `openai` 或 `gemini`：Claude 没有 Decisions 接口，写了在读配置时报错）、`model`（默认 `gpt-6-luna` / `gemini-decision-1`）、`instructions`（题面）、`timeout_seconds`（默认 3）、`history_turns`（默认 3）、`switch_margin`（默认 0.2）。
+- `[decisions]`：不写这个表就不做决策，始终用默认模型（它不在候选里时用候选里排在最前面的）。字段是 `provider`（必填，只能是 `openai` 或 `gemini`：Claude 没有 Decisions 接口，写了在读配置时报错）、`model`（默认 `gpt-6-luna` / `gemini-decision-2`）、`instructions`（题面）、`timeout_seconds`（默认 3）、`history_turns`（默认 3）、`switch_margin`（默认 0.2）。
 - `[[models]]` 的 `description`：一句话说明这个模型适合回答什么样的消息，就是选择题里这个选项的描述。配置了 `[decisions]` 且模型多于一个时必填。
 - 配置了 `[decisions]` 时最多 255 个模型，这是两家选择题选项数的共同上限。
 - 决策模型与同一家的对话模型共用客户端，`[providers.*]` 的接口地址与代理同样生效。
@@ -80,3 +80,18 @@ Gemini 的 Decisions 在 `v1beta` 下，而对话用的 Interactions 在 `v1` �
 - OpenAI 的第一次是 1.3 秒，之后都在 0.2 秒左右，应是首次建立连接的开销；机器人里客户端常驻复用，平时应接近后者，但空闲久了连接断开后的第一条消息仍会慢一些。默认的 3 秒时限两家都绰绰有余。
 - 两家的概率之和都是 1，`PROBABILITY_SUM_TOLERANCE` 的 0.02 不会误伤正常结果。
 - 两家都没有输出 token，与文档一致。
+
+## Gemini Decision 2 的实测（2026-12-15）
+
+同一天用 `tests/live/test_live_decisions.py` 对比 Gemini 的两个决策模型（`QTALK_LIVE_GEMINI_DECISION_MODEL` 切换），各连发 5 次同一道选模型的题：
+
+| 模型 | 耗时（最小 / 中位数 / 最大） | 概率 | 概率之和 | 输入 token |
+| --- | --- | --- | --- | --- |
+| `gemini-decision-1` | 158 / 170 / 472 毫秒 | solve 0.986，support 0.014 | 1.0000 | 313 |
+| `gemini-decision-2` | 160 / 164 / 373 毫秒 | solve 0.971，support 0.029 | 1.0000 | 291 |
+
+- 适配器不用改：请求与响应的形状没变，是非题的概率本来就按 [0, 1] 校验。五次结果完全一致，延迟两者相当。
+- 带 1 秒正弦波 WAV 的选择题（tone / speech / music）：Decision 1 给 tone 0.478、speech 0.437，Decision 2 给 tone 0.830。
+- 档案题见[「档案题在 Gemini 上的实测」](memory.md#档案题在-gemini-上的实测2026-12-15)：现有的阈值 0.5 不用改。
+- 插话题：18 条虚构用例（10 条补充或修正，8 条新问题或应答）直接调用决策接口各问一次（脚本没有放进仓库）。Decision 1 与 2 都 18 条判对；Decision 2 判为补充的最低 0.858，判为新问题的最高 0.027，`STEER_THRESHOLD` 的 0.5 不用改。同样的用例 `gpt-6-luna` 判错一条：把一句话拆成两条发的「我想」「学吉他，从哪开始比较好」给了 0.05。
+- 选模型与选话题的选择题只看了上面这一道题，`switch_margin` 与 `[topics].second_threshold` 没有单独测。

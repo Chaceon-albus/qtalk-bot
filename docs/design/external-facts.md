@@ -10,17 +10,19 @@ Decisions API、模型、内置搜索、思考摘要与过程标记这四节里�
 | --- | --- | --- |
 | 接口 | `POST /v1/decisions` | `POST /v1beta/decisions` |
 | SDK | `client.decisions.create()` | `client.decisions.create()`，`google-genai` ≥ 3.2 |
-| 模型 | `gpt-6-luna` | `gemini-decision-1` |
+| 模型 | `gpt-6-luna` | `gemini-decision-2`（`gemini-decision-1` 仍可用） |
 | 题型 | `predicate`、`choice`（2–255 项）、`score` | `noul`（是非）、`choice`（2–255 项）、`score` |
 | 每次题数 | 1–400 | 1–1000 |
 | 输入 | 文本、图片、消息数组；不收音频和文件 | 文本、图片、音频、视频、PDF；历史只能当文本传 |
 | 失败形态 | 单道题可能返回拒答 | 安全拦截返回 HTTP 400 |
 | 价格 | 每百万输入 token 0.10 美元，不收输出费 | 相同 |
-| 状态 | 2026-10-22 正式发布 | 2026-11-11 发布，在 `v1beta` 下 |
+| 状态 | 2026-10-22 正式发布 | Decision 1 2026-11-11、Decision 2 2026-12-15 发布，都在 `v1beta` 下 |
 
 两家取交集来用：历史当文本传，语音用文字版参与决策。两家给出的概率不能直接比较，阈值按服务商分别配置。
 
-文档：[OpenAI 指南](https://developers.openai.com/api/docs/guides/decisions)、[OpenAI 接口](https://developers.openai.com/api/reference/resources/decisions/methods/create)、[Gemini 指南](https://aistudio.google.com/docs/decisions-api.md)、[Gemini 模型页](https://aistudio.google.com/docs/models/gemini-decision-1.md)、[Gemini 速率限制](https://aistudio.google.com/docs/rate-limits.md)。
+Gemini Decision 2（2026-12-15 查自官方的模型页、Decisions 指南、更新日志与停用页）：接口、题型、限额、价格与速率限制都与 Decision 1 相同，官方说准确率更高、延迟更低，没有给数字。是非题的 `noul` 从 Decision 1 的 [0.01, 0.99] 扩到 [0, 1]；`score` 的 `confidence` 改成看概率是否集中在相邻的几档（本项目不用 `score` 与 `confidence`）。迁移说明要求按自己的流量重新调阈值。两个模型都没有公布停用日期。本项目用到的决策请求与响应字段在 google-genai 3.10.0 里没有变化。
+
+文档：[OpenAI 指南](https://developers.openai.com/api/docs/guides/decisions)、[OpenAI 接口](https://developers.openai.com/api/reference/resources/decisions/methods/create)、[Gemini 指南](https://aistudio.google.com/docs/decisions-api.md)、[Gemini 迁移说明](https://aistudio.google.com/docs/decisions-api.md#calibration-migration)、[Gemini Decision 2 模型页](https://aistudio.google.com/docs/models/gemini-decision-2.md)、[Gemini Decision 1 模型页](https://aistudio.google.com/docs/models/gemini-decision-1.md)、[Gemini 速率限制](https://aistudio.google.com/docs/rate-limits.md)。
 
 ## 模型
 
