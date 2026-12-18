@@ -181,7 +181,7 @@ async def test_gemini_sees_hears_and_reads() -> None:
         pytest.skip("没有设置 GEMINI_API_KEY")
     client = create_gemini_client(key)
     try:
-        name = os.environ.get("QTALK_LIVE_GEMINI_MODEL", "gemini-4-hydrogen")
+        name = os.environ.get("QTALK_LIVE_GEMINI_MODEL", "gemini-helium")
         model = GeminiChatModel(client, name=f"gemini:{name}", model=name)
         await run(model, "图片", *IMAGE)
         await run(model, "WAV", *AUDIO)

@@ -74,7 +74,7 @@ async def test_gemini_says_one_sentence() -> None:
         pytest.skip("没有设置 GEMINI_API_KEY")
     client = create_gemini_client(key)
     try:
-        name = os.environ.get("QTALK_LIVE_GEMINI_MODEL", "gemini-4-hydrogen")
+        name = os.environ.get("QTALK_LIVE_GEMINI_MODEL", "gemini-helium")
         await run(GeminiChatModel(client, name=f"gemini:{name}", model=name))
     finally:
         await client.aio.aclose()

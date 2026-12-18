@@ -90,7 +90,7 @@ async def gemini() -> AsyncIterator[tuple[genai.Client, str]]:
         pytest.skip("没有设置 GEMINI_API_KEY")
     client = create_client(key)
     try:
-        yield client, os.environ.get("QTALK_LIVE_GEMINI_MODEL", "gemini-4-hydrogen")
+        yield client, os.environ.get("QTALK_LIVE_GEMINI_MODEL", "gemini-helium")
     finally:
         await client.aio.aclose()
         client.close()
