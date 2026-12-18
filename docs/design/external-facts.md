@@ -31,12 +31,15 @@ Gemini Decision 2（2026-12-15 查自官方的模型页、Decisions 指南、更
 | `gpt-6.2-sol` | 文本、图片 | 支持 |
 | `gpt-6-luna` | 文本、图片 | 支持 |
 | `gemini-4-hydrogen` | 文本、图片、音频、视频、PDF | 支持 |
+| `gemini-helium` | 文本、图片、音频、视频、PDF 与 Office、OpenDocument 文档 | 支持 |
 
 输出上限（2026-11-19 查）：Interactions API 不传 `max_output_tokens` 时，Gemini 4 系列（含 `gemini-4-hydrogen`）每次回答最多生成 65,536 个 token（思考加输出），流式与非流式、前台与后台都一样；要超过 64K 得显式把 `max_output_tokens` 设到 65,536 以上（「long decode」，最多 1,048,576，与输入共用上下文），SDK 默认的自动续写会接着读后续各跳。出处是 [Long decode](https://aistudio.google.com/docs/long-decode) 的「Output limits」表；[gemini-4-hydrogen 模型页](https://aistudio.google.com/docs/models/gemini-4-hydrogen) 写的是「65,536（默认，同步）/ 最多 1,048,576（long decode）」；[Interactions 接口文档](https://aistudio.google.com/api-reference/interactions-api) 的 `max_output_tokens` 只写了含义，没写默认值。OpenAI 一侧没有查。
 
+`gemini-helium`（2026-12-18 查，当天发布）接替 `gemini-4-hydrogen`，请求格式相同，价格也相同（每百万 token 输入 1.50 美元、输出 7.50 美元，搜索同样没有免费档）；输出上限同上（默认 65,536，最多 1,048,576，与输入共用上下文）。思考级别多了 `minimal`，可选 `minimal`、`low`、`medium`、`high`、`xhigh`，默认 `high`。行为上有两处不同：PDF 不写 `processing` 时只发 288 DPI 的页面图片、不再附上抽出的文字（模型仍从图片里读字；要文字得把 `content_layers` 设为 `["page_image", "page_text"]`，本项目没有设，实测见[「附件」的「Gemini Helium 读 PDF 的实测」](attachments.md#gemini-helium-读-pdf-的实测2026-12-18)）；视频不写 `processing` 时默认 `auto`（本项目不发视频）。`gemini-4-hydrogen` 没有公布停用日期。官方文档没有说明名字里为什么不再带 4。接口里另有一个文档没写的 `gemini-4-helium`：它在模型列表里，元数据除名字外与 `gemini-helium` 相同，用它调用时响应里的 `model` 是 `gemini-helium`（2026-12-18 实测），可见只是别名；本项目用文档里的 `gemini-helium`。
+
 语音转写：OpenAI 是 `gpt-transcribe`，Gemini 是 `gemini-3.5-transcribe`；Gemini 的通用模型也能直接收音频。
 
-文档：[gpt-6.2-sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol)、[gpt-6-luna](https://developers.openai.com/api/docs/models/gpt-6-luna)、[gemini-4-hydrogen](https://aistudio.google.com/docs/models/gemini-4-hydrogen.md)、[OpenAI 语音转写](https://developers.openai.com/api/docs/guides/speech-to-text)、[Gemini 语音转写](https://aistudio.google.com/docs/transcribe.md)。
+文档：[gpt-6.2-sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol)、[gpt-6-luna](https://developers.openai.com/api/docs/models/gpt-6-luna)、[gemini-4-hydrogen](https://aistudio.google.com/docs/models/gemini-4-hydrogen.md)、[gemini-helium](https://aistudio.google.com/docs/models/gemini-helium.md)、[Gemini Helium 的新变化](https://aistudio.google.com/docs/whats-new-gemini-helium.md)、[Gemini 停用时间表](https://aistudio.google.com/docs/deprecations.md)、[OpenAI 语音转写](https://developers.openai.com/api/docs/guides/speech-to-text)、[Gemini 语音转写](https://aistudio.google.com/docs/transcribe.md)。
 
 ## Gemini 的音频输入
 
@@ -60,7 +63,7 @@ Gemini Decision 2（2026-12-15 查自官方的模型页、Decisions 指南、更
 | --- | --- | --- |
 | 接口 | Responses API；GPT-6.2 的工具调用不支持 Chat Completions | Interactions API；`generateContent` 已标为旧接口 |
 | 工具 | `{"type": "web_search"}` | `{"type": "google_search"}` |
-| 价格 | 每千次调用 10 美元，另计搜索内容的 token | 每月 5000 次免费，之后每千次 14 美元；`gemini-4-hydrogen` 的免费档不可用 |
+| 价格 | 每千次调用 10 美元，另计搜索内容的 token | 每月 5000 次免费，之后每千次 14 美元；`gemini-4-hydrogen` 与 `gemini-helium` 的免费档不可用 |
 | 搜索中的事件 | `response.web_search_call.in_progress` / `searching` / `completed`，不含查询词 | `google_search_call` 步骤的 `step.delta` 里带查询词 |
 | 查询词在哪 | `web_search_call` 输出项的 `action`，从 `response.output_item.done` 读 | 同上，流式过程中可见 |
 | 引用 | 文本里的 `url_citation` 标注 | `model_output` 文本块上的 `url_citation` 标注 |
